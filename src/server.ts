@@ -519,6 +519,43 @@ export function createGoogleFlowServer(config: Config) {
     },
   );
 
+    server.registerTool("flow_run_image_job", {
+        title: "Run end-to-end Google Flow image job in one call",
+        description: "Upload reference (optional), attach to prompt, submit Nano Banana generation, wait for top newest outputs, and download 2K result(s) locally in one compact low-token tool call.",
+        inputSchema: z.object({
+            projectId: z.string().uuid(),
+            referenceFilePath: z.string().min(1).optional(),
+            prompt: z.string().min(1),
+            destinationDir: z.string().min(1),
+            fileName: z.string().min(1),
+            downloadAllCandidates: z.boolean().default(true),
+            timeoutSeconds: z.number().int().min(20).max(600).default(180),
+            pollIntervalSeconds: z.number().int().min(3).max(30).default(6),
+            userApprovedCreditSpend: z.literal(true),
+        }),
+        annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+    }, async ({ projectId, ...input }) => {
+        await projectGuard(projectId);
+        const state = await store.read();
+        const project = state.projects.find((item) => item.id === projectId);
+        if (!project?.flowProjectUrl)
+            throw new Error("Project has no linked Google Flow URL.");
+        const result = await flow.runImageJob({ ...input, projectUrl: project.flowProjectUrl });
+        for (const dl of result.downloads ?? []) {
+            await store.registerAsset({
+                projectId,
+                kind: "image",
+                role: "generated",
+                title: input.fileName,
+                sourcePath: dl.path,
+                providerMediaId: dl.tileId,
+                providerMediaUrl: dl.sourceUrl,
+                checksum: await sha256File(dl.path),
+                locked: true,
+            });
+        }
+        return response(result);
+    });
   server.registerTool(
     "job_record_result",
     {

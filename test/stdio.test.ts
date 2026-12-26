@@ -37,7 +37,7 @@ test("stdio client discovers the expected MCP tools", async () => {
     ]) {
       assert.ok(names.has(expected), `missing tool: ${expected}`);
     }
-    assert.equal(tools.length, 22);
+    assert.equal(tools.length, 23);
   } finally {
     await client.close();
   }

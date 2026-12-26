@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { access, mkdir, stat } from "node:fs/promises";
+import { access, mkdir, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import { chromium, type BrowserContext, type Download, type Locator, type Page } from "playwright-core";
@@ -8,7 +8,44 @@ import type { Config } from "./config.js";
 import { StateStore } from "./state.js";
 import type { AuthRecord, FlowMediaItem, PageInspection } from "./types.js";
 
-const FLOW_URL = "https://labs.google/fx/tools/flow";
+const FLOW_URL = "https://flow.google.com/";
+const isFlowHost = (hostname: string) => hostname === "flow.google.com" || hostname === "labs.google";
+const isFlowUrl = (raw: string) => {
+    try {
+        const u = new URL(raw);
+        return u.protocol === "https:" && isFlowHost(u.hostname);
+    }
+    catch {
+        return false;
+    }
+};
+type ImageInput = {projectUrl:string;prompt:string;destinationDir:string;fileName:string;
+    referenceFilePath?:string;pollIntervalSeconds?:number;timeoutSeconds?:number;
+    downloadAllCandidates?:boolean;signal?:AbortSignal};
+export async function promptControl(page:Page) {
+  const valid = page.locator("[contenteditable=true]:visible, textarea:visible:not([name*='captcha' i]):not([id*='captcha' i]), [role=textbox]:visible:not(textarea):not(input[type=password])")
+    .filter({visible:true});
+  await valid.first().waitFor({state:"visible",timeout:10000});
+  const choices=[];
+  for(const box of await valid.all()) {
+    if(!(await box.isEditable()) || await box.evaluate(e=>!!e.closest("[aria-hidden=true],[inert],[id*='captcha' i],[name*='captcha' i]"))) continue;
+    choices.push(box);
+  }
+  const named=[];
+  for (const box of choices) if(await box.evaluate(e=>/prompt|描述|提示|create|生成|想要/i.test(["placeholder","aria-label","data-placeholder"].map(k=>e.getAttribute(k)).join(" "))))named.push(box);
+  const result=named.length?named:choices;
+  if(result.length!==1)throw Error("Expected one visible editable Flow prompt");
+  return result[0]!;
+}
+export async function submitControl(page:Page,box:Locator){
+  const form=box.locator("xpath=ancestor::form[1]");
+  const root=await form.count()?form:page;
+  const button=root.getByRole("button",{name:/^(?:(?:arrow_forward|send|sparkle)\s*)?(?:开始生成|生成|创建|Generate(?: image)?|Create(?: image)?)$/i}).filter({visible:true});
+  await button.first().waitFor({state:"visible",timeout:10000});
+  if(await button.count()!==1||!await button.isEnabled())throw Error("Ambiguous or disabled generation button");
+  return button;
+}
+
 const CREDIT_ACTION = /^(generate|create|生成|制作|产生)(\s|$)/i;
 const BLOCKED_AUTH_ACTION = /(password|passkey|verification|验证码|验证|sign\s*out|log\s*out|退出登录|登出)/i;
 
@@ -71,7 +108,7 @@ export class FlowBrowserAdapter {
     if (!state.projects.some((project) => project.id === input.projectId)) throw new Error(`Project not found: ${input.projectId}`);
     try {
       const page = await this.ensurePage();
-      if (!page.url().startsWith(FLOW_URL)) await page.goto(FLOW_URL, { waitUntil: "domcontentloaded", timeout: 45_000 });
+      if (!isFlowUrl(page.url())) await page.goto(FLOW_URL, { waitUntil: "domcontentloaded", timeout: 45_000 });
       if ((await this.detectAuthentication()) === "login_required") throw new Error("Google still shows a login page. Complete login in the normal Chrome window first.");
     } catch (error) {
       if (/profile.*in use|processsingleton|user data directory.*in use|singletonlock/i.test((error as Error).message)) {
@@ -140,7 +177,7 @@ export class FlowBrowserAdapter {
     pollIntervalSeconds: number;
   }): Promise<{ status: "complete" | "failed" | "timeout"; media?: FlowMediaItem; observations: number; page: PageInspection }> {
     const page = await this.ensurePage();
-    if (!page.url().startsWith(input.projectUrl)) await this.openFlowProject(input.projectUrl);
+    if (new URL(page.url()).origin !== new URL(input.projectUrl).origin || new URL(page.url()).pathname.replace(/\/$/, "") !== new URL(input.projectUrl).pathname.replace(/\/$/, "")) await this.openFlowProject(input.projectUrl);
     const baseline = new Set(input.baselineMediaIds);
     const deadline = Date.now() + input.timeoutSeconds * 1_000;
     let failedObservations = 0;
@@ -157,7 +194,7 @@ export class FlowBrowserAdapter {
       const remaining = deadline - Date.now();
       if (remaining <= 0) break;
       await page.waitForTimeout(Math.min(input.pollIntervalSeconds * 1_000, remaining));
-      await page.reload({ waitUntil: "domcontentloaded", timeout: 45_000 }).catch(() => undefined);
+      if (observations % 6 === 0) await page.reload({ waitUntil: "domcontentloaded", timeout: 45_000 }).catch(() => undefined);
       await page.waitForTimeout(1_500);
     }
     return { status: "timeout", observations, page: inspection };
@@ -182,7 +219,31 @@ export class FlowBrowserAdapter {
       const locator = frame.locator("input[type='file']");
       for (let index = 0; index < await locator.count(); index += 1) inputs.push(locator.nth(index));
     }
-    if (inputs.length === 0) throw new Error("No file input is currently present. Inspect or open the upload control first.");
+        if (inputs.length === 0) {
+            const findUploadTrigger = () => page
+                .getByRole("button", { name: /上传媒体|upload\s*上传|upload\s*media|upload\s*image|^upload$/i })
+                .or(page.getByRole("menuitem", { name: /上传媒体|upload\s*上传|upload\s*media|upload\s*image|^upload$/i }))
+                .last();
+            let uploadBtn = findUploadTrigger();
+            if (!(await uploadBtn.isVisible().catch(() => false))) {
+                const addAssetBtn = page.getByRole("button", { name: /在提示框中添加素材|add.*asset|attach/i }).first();
+                if (await addAssetBtn.isVisible().catch(() => false)) {
+                    await addAssetBtn.click();
+                    await page.waitForTimeout(700);
+                    uploadBtn = findUploadTrigger();
+                }
+            }
+            if (await uploadBtn.isVisible().catch(() => false)) {
+                const [chooser] = await Promise.all([
+                    page.waitForEvent("filechooser", { timeout: 15_000 }),
+                    uploadBtn.click(),
+                ]);
+                await chooser.setFiles(absolute);
+                await page.waitForTimeout(3_000);
+                return this.inspectPage();
+            }
+            throw new Error("No file input is currently present. Inspect or open the upload control first.");
+        }
     const index = input.inputIndex ?? 0;
     if (!inputs[index]) throw new Error(`File input index ${index} does not exist.`);
     await inputs[index].setInputFiles(absolute);
@@ -244,21 +305,177 @@ export class FlowBrowserAdapter {
   }
 
   async downloadMedia(input: { projectUrl: string; mediaId?: string; title?: string; destinationDir: string; fileName?: string }): Promise<{ path: string; suggestedFileName: string; sourceUrl: string; media: FlowMediaItem; bytes: number }> {
-    const { media } = await this.openMedia(input);
-    const page = await this.ensurePage();
-    const downloadControl = page.getByRole("button", { name: /Download|下载/i }).first();
-    if (!(await downloadControl.isVisible().catch(() => false))) throw new Error("Flow media detail page does not expose a visible Download control.");
-    let download = await Promise.all([
-      page.waitForEvent("download", { timeout: 10_000 }).catch(() => undefined), downloadControl.click(),
-    ]).then(([value]) => value);
-    if (!download) {
-      const menuItem = page.getByText(/Original|Original size|原始|原图|1080p|720p/i).last();
-      if (!(await menuItem.isVisible().catch(() => false))) throw new Error("Download menu opened, but no supported original-size item was found.");
-      download = await Promise.all([page.waitForEvent("download", { timeout: 30_000 }), menuItem.click()]).then(([value]) => value);
+        this.validateFlowProjectUrl(input.projectUrl);
+        const page = await this.ensurePage();
+        if (new URL(page.url()).origin !== new URL(input.projectUrl).origin || new URL(page.url()).pathname.replace(/\/$/, "") !== new URL(input.projectUrl).pathname.replace(/\/$/, ""))
+            await this.openFlowProject(input.projectUrl);
+        const media = await this.findMedia(input);
+        let openedDetail = false;
+        if (media.href && media.href.includes("/edit/")) {
+            await page.goto(media.href, { waitUntil: "domcontentloaded", timeout: 45_000 });
+            await page.getByRole("button", { name: /Download|下载/i }).first().waitFor({ state: "visible", timeout: 30_000 }).catch(() => undefined);
+            openedDetail = true;
+        }
+        else if (media.href) {
+            const targetImg = page.locator(`img[src="${media.href.replace(/"/g, '\\"')}"]`).first();
+            if (await targetImg.isVisible().catch(() => false)) {
+                await targetImg.click();
+                await page.waitForTimeout(1_200);
+                openedDetail = true;
+            }
+        }
+        const downloadControl = page.getByRole("button", { name: /Download|下载/i }).first();
+        let download: Download | undefined;
+        if (await downloadControl.isVisible().catch(() => false)) {
+            download = await Promise.all([
+                page.waitForEvent("download", { timeout: 10_000 }).catch(() => undefined),
+                downloadControl.click(),
+            ]).then(([value]) => value);
+            if (!download) {
+                const menuItem = page.getByText(/2K|Original|Original size|原始|原图|1080p|720p/i).first();
+                if (await menuItem.isVisible().catch(() => false)) {
+                    download = await Promise.all([
+                        page.waitForEvent("download", { timeout: 30_000 }).catch(() => undefined),
+                        menuItem.click(),
+                    ]).then(([value]) => value);
+                }
+            }
+        }
+        if (download) {
+            const saved = await this.saveDownload(download, input.destinationDir, input.fileName, page.url());
+            return { ...saved, media, bytes: (await stat(saved.path)).size };
+        }
+        // Fallback: fetch full-res image directly from browser session if lightbox download button wasn't exposed
+        if (media.href && /^https:\/\/([a-z0-9-]+\.)*(googleusercontent\.com|googleapis\.com|google\.com)\//i.test(media.href)) {
+            const res = await page.context().request.get(media.href);
+            if (res.ok()) {
+                const buf = await res.body();
+                if (buf.length > 1024) {
+                    const destinationDir = path.resolve(input.destinationDir);
+                    await mkdir(destinationDir, { recursive: true });
+                    const ext = (res.headers()["content-type"] ?? "").includes("png") ? ".png" : ".jpg";
+                    const requestedName = input.fileName ? path.basename(input.fileName) : `${media.tileId}${ext}`;
+                    const destination = path.join(destinationDir, requestedName);
+                    await writeFile(destination, buf);
+                    return { path: destination, suggestedFileName: requestedName, sourceUrl: media.href, media, bytes: buf.length };
+                }
+            }
+        }
+        if (!openedDetail)
+            throw new Error("Flow media detail page does not expose a visible Download control.");
+        throw new Error("Flow did not produce a download.");
     }
-    if (!download) throw new Error("Flow did not produce a download.");
-    const saved = await this.saveDownload(download, input.destinationDir, input.fileName, page.url());
-    return { ...saved, media, bytes: (await stat(saved.path)).size };
+  async runImageJob(input:ImageInput) {
+    let state: "not_submitted"|"unknown"|"submitted"|"download_failed"="not_submitted";
+    const downloads: {path:string;bytes:number;tileId:string;sourceUrl:string}[]=[];
+    try {
+        input.signal?.throwIfAborted();
+        const startedAt = Date.now();
+        const page = await this.ensurePage();
+        this.validateFlowProjectUrl(input.projectUrl);
+        if (new URL(page.url()).origin !== new URL(input.projectUrl).origin || new URL(page.url()).pathname.replace(/\/$/, "") !== new URL(input.projectUrl).pathname.replace(/\/$/, "")) {
+            await page.goto(input.projectUrl, { waitUntil: "domcontentloaded", timeout: 45_000 });
+            await page.waitForTimeout(3_000);
+        }
+        // Wait for composer to hydrate
+        const addAssetBtn = page.getByRole("button", { name: /在提示框中添加素材|add.*asset/i }).first();
+        await addAssetBtn.waitFor({ state: "visible", timeout: 25_000 }).catch(() => undefined);
+        // Ensure direct Image composer rather than Flow Agent chat mode
+        const bodySnap = await page.locator("body").innerText().catch(() => "");
+        if (!bodySnap.includes("Nano Banana") && bodySnap.includes("接下来做什么")) {
+            const modeBtn = page.getByRole("button", { name: /Flow 智能体/i }).first();
+            if (await modeBtn.isVisible().catch(() => false)) {
+                await modeBtn.click();
+                await page.waitForTimeout(1_000);
+            }
+        }
+        // Clear any leftover reference/prompt from prior run
+        const clearBtn = page.getByRole("button", { name: /清除提示|clear prompt/i }).first();
+        if (await clearBtn.isVisible().catch(() => false)) {
+            await clearBtn.click().catch(() => undefined);
+            await page.waitForTimeout(400);
+        }
+        // Upload & attach reference image if provided
+        if (input.referenceFilePath) {
+            const absolute = path.resolve(input.referenceFilePath);
+            await access(absolute);
+            const baseName = path.basename(absolute);
+            if (await addAssetBtn.isVisible().catch(() => false)) {
+                await addAssetBtn.click();
+                await page.waitForTimeout(800);
+            }
+            const uploadBtn = page
+                .getByRole("button", { name: /上传媒体|upload\s*上传|upload\s*media|upload\s*image|^upload$/i })
+                .or(page.getByRole("menuitem", { name: /上传媒体|upload\s*上传|upload\s*media|upload\s*image|^upload$/i }))
+                .last();
+            await uploadBtn.waitFor({ state: "visible", timeout: 10_000 });
+            const [chooser] = await Promise.all([
+                page.waitForEvent("filechooser", { timeout: 15_000 }),
+                uploadBtn.click(),
+            ]);
+            await chooser.setFiles(absolute);
+            // Wait until upload finishes (button contains baseName and NOT "正在上传")
+            const uploadDeadline = Date.now() + 35_000;
+            let attached = false;
+            while (Date.now() < uploadDeadline) {
+                await page.waitForTimeout(1_000);
+                const candidate = page.getByText(baseName, { exact: false }).first();
+                if (await candidate.isVisible().catch(() => false)) {
+                    const txt = (await candidate.innerText().catch(() => "")).trim();
+                    if (txt && !/正在上传|uploading/i.test(txt)) {
+                        await candidate.click();
+                        await page.waitForTimeout(500);
+                        const confirmAttach = page.getByRole("button", { name: /添加到提示|add to prompt/i }).first();
+                        if (await confirmAttach.isVisible().catch(() => false)) {
+                            await confirmAttach.click();
+                            await page.waitForTimeout(1_000);
+                        }
+                        attached = true;
+                        break;
+                    }
+                }
+            }
+            if (!attached)
+                throw new Error(`Uploaded "${baseName}" did not finish attaching within 35s.`);
+        }
+        // Capture baseline AFTER reference upload so the reference tile itself is excluded
+        const baselineIds = new Set((await this.inspectMedia()).flatMap((m) => [m.tileId, m.providerMediaId].filter(Boolean)));
+        if(!isFlowUrl(page.url()))throw Error("Unexpected project origin");
+        const textbox=await promptControl(page);
+        await textbox.fill(input.prompt);
+        const submit=await submitControl(page,textbox);
+        input.signal?.throwIfAborted();
+        state="unknown";
+        await submit.click({timeout:15000});
+        state="submitted";
+        const deadline=Date.now()+Math.max(20,input.timeoutSeconds??180)*1000;
+        const count=input.downloadAllCandidates?2:1;
+        const found=new Map<string,FlowMediaItem>();
+        let polls=0;
+        while(Date.now()<deadline && found.size<count){
+          input.signal?.throwIfAborted();
+          await page.waitForTimeout(Math.max(3,input.pollIntervalSeconds??6)*1000);
+          polls++;
+          for(const m of (await this.inspectMedia()).slice(0,4)){
+            const key=m.providerMediaId||m.tileId;
+            if(m.kind==="image" && key && !baselineIds.has(m.tileId) && !baselineIds.has(key))found.set(key,m);
+          }
+        }
+        const parsed=path.parse(input.fileName);
+        const items=[...found.values()].slice(0,count).map((m,i)=>({mediaId:m.tileId,fileName:i?parsed.name+"_b"+(parsed.ext||".png"):input.fileName}));
+        for (const [i,item] of items.entries()){
+          input.signal?.throwIfAborted();
+          try {
+            const saved=await this.downloadMedia({...item,projectUrl:input.projectUrl,destinationDir:input.destinationDir});
+            downloads.push({path:saved.path,bytes:saved.bytes,tileId:item.mediaId,sourceUrl:saved.sourceUrl});
+          }catch{
+            return {state:"download_failed" as const,status:"download_failed",downloads,pending:items.slice(i),polls};
+          }
+        }
+        return {state,status:downloads.length===count?"complete":"timeout",candidateCount:found.size,downloads,polls,elapsedMs:Date.now()-startedAt};
+    } catch(e) {
+      throw Object.assign(e instanceof Error?e:Error("Flow failure"),{state});
+    }
   }
 
   async close(): Promise<void> {
@@ -284,7 +501,7 @@ export class FlowBrowserAdapter {
       });
     }
     if (!this.page || this.page.isClosed()) {
-      this.page = this.context.pages().find((candidate) => candidate.url().includes("labs.google")) ?? this.context.pages()[0] ?? await this.context.newPage();
+      this.page = this.context.pages().find((candidate) => isFlowUrl(candidate.url())) ?? this.context.pages()[0] ?? await this.context.newPage();
     }
     return this.page;
   }
@@ -300,7 +517,7 @@ export class FlowBrowserAdapter {
         if (!(await tile.isVisible().catch(() => false))) continue;
         const item = await tile.evaluate((element) => {
           const domTileId = element.getAttribute("data-tile-id") ?? "";
-          const anchor = element.querySelector("a[href*='/fx/tools/flow/project/'][href*='/edit/']") as HTMLAnchorElement | null;
+          const anchor = element.querySelector("a[href*='/project/'][href*='/edit/']") as HTMLAnchorElement | null;
           const href = anchor ? new URL(anchor.href, location.origin).toString() : "";
           const tileId = href ? new URL(href).pathname.split("/").filter(Boolean).at(-1) ?? domTileId.replace(/^fe_id_/, "") : domTileId.replace(/^fe_id_/, "");
           const video = element.querySelector("video") as HTMLVideoElement | null;
@@ -322,6 +539,44 @@ export class FlowBrowserAdapter {
         });
         if (item.tileId && item.href) results.push(item);
       }
+            if (results.length === 0) {
+                const imgs = await frame.evaluate(() => {
+                    const out: FlowMediaItem[] = [];
+                    const nodes = Array.from(document.querySelectorAll("img"));
+                    for (const img of nodes) {
+                        const src = img.currentSrc || img.getAttribute("src") || "";
+                        if (!src || src.startsWith("data:image/svg") || src.includes("googleusercontent.com/a/"))
+                            continue;
+                        const rect = img.getBoundingClientRect();
+                        if (rect.width < 96 || rect.height < 96)
+                            continue;
+                        if (img.naturalWidth > 0 && img.naturalWidth < 200)
+                            continue;
+                        const anchor = img.closest<HTMLAnchorElement>("a[href*='/project/']");
+                        const href = anchor ? new URL(anchor.href, location.origin).toString() : src;
+                        let key = "";
+                        try {
+                            const u = new URL(src, location.origin);
+                            key = u.searchParams.get("name") || u.pathname.split("/").filter(Boolean).slice(-2).join("_");
+                        }
+                        catch {
+                            key = src.slice(-32);
+                        }
+                        key = key.replace(/[^a-zA-Z0-9_-]/g, "_").slice(-48) || `img_${out.length}`;
+                        const alt = (img.getAttribute("alt") || "").trim();
+                        out.push({
+                            tileId: key,
+                            providerMediaId: key,
+                            title: alt || key,
+                            kind: "image",
+                            href,
+                        });
+                    }
+                    return out;
+                }).catch(() => []);
+                for (const item of imgs)
+                    results.push(item);
+            }
     }
     return [...new Map(results.map((item) => [item.href, item])).values()];
   }
@@ -354,8 +609,10 @@ export class FlowBrowserAdapter {
   }
 
   private validateFlowProjectUrl(projectUrl: string): void {
-    const url = new URL(projectUrl);
-    if (url.protocol !== "https:" || url.hostname !== "labs.google" || !url.pathname.startsWith("/fx/tools/flow/project/")) {
+        const url = new URL(projectUrl);
+        const validNew = url.hostname === "flow.google.com" && url.pathname.startsWith("/project/");
+        const validLegacy = url.hostname === "labs.google" && url.pathname.startsWith("/fx/tools/flow/project/");
+        if (url.protocol !== "https:" || (!validNew && !validLegacy)) {
       throw new Error("Only official Google Flow project URLs are allowed.");
     }
   }
@@ -363,7 +620,7 @@ export class FlowBrowserAdapter {
   private async detectAuthentication(): Promise<"login_required" | "signed_in"> {
     const page = await this.ensurePage();
     const hostname = new URL(page.url()).hostname;
-    if (hostname === "accounts.google.com" || hostname !== "labs.google") return "login_required";
+    if (hostname === "accounts.google.com" || !isFlowHost(hostname)) return "login_required";
     const signInLinks = page.locator("a[href*='accounts.google.com']").filter({ hasText: /sign in|登录|登入/i });
     return await signInLinks.count() ? "login_required" : "signed_in";
   }
