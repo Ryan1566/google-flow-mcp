@@ -1,5 +1,7 @@
+import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { access, mkdir, stat, writeFile } from "node:fs/promises";
+import { access, copyFile, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { chromium, type BrowserContext, type Download, type Locator, type Page } from "playwright-core";
@@ -7,6 +9,36 @@ import { chromium, type BrowserContext, type Download, type Locator, type Page }
 import type { Config } from "./config.js";
 import { StateStore } from "./state.js";
 import type { AuthRecord, FlowMediaItem, PageInspection } from "./types.js";
+
+export const ADAPTER_VERSION = "1.1.0";
+export const ADAPTER_CAPABILITIES = Object.freeze({
+    adapterVersion: ADAPTER_VERSION,
+    maxReferences: 3,
+    verifySettings: true,
+    verifyAttachments: true,
+    thinkingLevels: Object.freeze(["low", "medium", "high", "deep"] as const),
+    resolutions: Object.freeze(["1K", "2K"] as const),
+    candidateCounts: Object.freeze([1, 2, 3, 4] as const),
+    mediaEdit: false,
+});
+
+export type ThinkingLevel = typeof ADAPTER_CAPABILITIES.thinkingLevels[number];
+export type FlowResolution = typeof ADAPTER_CAPABILITIES.resolutions[number];
+export type FlowSettingsSnapshot = {
+    mode?: "image" | "video" | null;
+    model?: string | null;
+    aspect?: string | null;
+    resolution?: FlowResolution | null;
+    thinkingLevel?: ThinkingLevel | null;
+    candidateCount?: number | null;
+};
+export type ReferenceInput = {
+    path: string;
+    role?: string;
+    uploadName?: string;
+    sha256?: string;
+    referenceId?: number;
+};
 
 const FLOW_URL = "https://flow.google.com/";
 const isFlowHost = (hostname: string) => hostname === "flow.google.com" || hostname === "labs.google";
@@ -19,9 +51,41 @@ const isFlowUrl = (raw: string) => {
         return false;
     }
 };
-type ImageInput = {projectUrl:string;prompt:string;destinationDir:string;fileName:string;
-    referenceFilePath?:string;pollIntervalSeconds?:number;timeoutSeconds?:number;
-    downloadAllCandidates?:boolean;signal?:AbortSignal};
+const normalizeModelName = (raw: string) => raw.replace(/[\p{Emoji_Presentation}\p{Extended_Pictographic}]/gu, "").replace(/arrow_drop_down/gi, "").replace(/\s+/g, " ").trim();
+const THINKING_MATCHERS: Record<ThinkingLevel, RegExp> = {
+    low: /^(?:低|low)$/i,
+    medium: /^(?:中|medium)$/i,
+    high: /^(?:高|high)$/i,
+    deep: /^(?:深入透彻|deep|thorough|max)$/i,
+};
+const parseThinkingLevel = (raw: string): ThinkingLevel | null => {
+    const clean = raw.trim();
+    for (const [level, re] of Object.entries(THINKING_MATCHERS) as [ThinkingLevel, RegExp][]) {
+        if (re.test(clean)) return level;
+    }
+    return null;
+};
+
+export type ImageInput = {
+    projectUrl: string;
+    prompt: string;
+    destinationDir: string;
+    fileName: string;
+    jobId?: string;
+    referenceFilePath?: string;
+    referenceFilePaths?: Array<string | ReferenceInput>;
+    model?: string;
+    aspect?: string;
+    resolution?: FlowResolution;
+    thinkingLevel?: ThinkingLevel;
+    candidateCount?: typeof ADAPTER_CAPABILITIES.candidateCounts[number];
+    verifySettings?: boolean;
+    strictAttribution?: boolean;
+    pollIntervalSeconds?: number;
+    timeoutSeconds?: number;
+    downloadAllCandidates?: boolean;
+    signal?: AbortSignal;
+};
 export async function promptControl(page:Page) {
   const valid = page.locator("[contenteditable=true]:visible, textarea:visible:not([name*='captcha' i]):not([id*='captcha' i]), [role=textbox]:visible:not(textarea):not(input[type=password])")
     .filter({visible:true});
@@ -44,6 +108,128 @@ export async function submitControl(page:Page,box:Locator){
   await button.first().waitFor({state:"visible",timeout:10000});
   if(await button.count()!==1||!await button.isEnabled())throw Error("Ambiguous or disabled generation button");
   return button;
+}
+
+type Setting = keyof FlowSettingsSnapshot;
+const settingKeys = ["mode", "model", "aspect", "resolution", "thinkingLevel", "candidateCount"] as const;
+const settingsSelector = "button, [role=radio], [role=tab], [role=option], [role=menuitemradio], [role=menuitem], [role=combobox], [aria-checked], [aria-selected], [data-state]";
+const mismatch = (reason: string) => Object.assign(new Error("SETTINGS_MISMATCH: " + reason), { code: "SETTINGS_MISMATCH" });
+const unverified = (reason: string) => Object.assign(new Error("REFERENCE_BINDING_UNVERIFIED: " + reason), { code: "REFERENCE_BINDING_UNVERIFIED" });
+
+function parseSetting(raw: string): FlowSettingsSnapshot {
+  const text = normalizeModelName(raw)
+    .replace(/^(?:model|aspect(?: ratio)?|resolution|thinking(?: level)?|模型|宽高比|比例|分辨率|思考(?:等级|水平)?)\s*[:：]?\s*/i, "")
+    .replace(/^(?:check(?:_circle)?|crop_\w+|aspect_ratio)\s*/i, "").trim();
+  if (/^(?:image\s*)?(?:图片|图像|image)$/i.test(text)) return { mode: "image" };
+  if (/^(?:videocam\s*)?(?:视频|video)$/i.test(text)) return { mode: "video" };
+  if (/^(?:Nano\s*Banana|Imagen)\b/i.test(text)) return { model: text };
+  const aspect = text.match(/(?:^|\s)(\d+\s*[:：]\s*\d+)(?:$|\s)/);
+  if (aspect) return { aspect: aspect[1].replace(/\s/g, "").replace("：", ":") };
+  if (/^[12]k$/i.test(text)) return { resolution: text.toUpperCase() as FlowResolution };
+  const count = text.match(/^(?:[x×]\s*([1-4])|([1-4])\s*[x×])$/i);
+  if (count) return { candidateCount: Number(count[1] || count[2]) };
+  const thinkingLevel = parseThinkingLevel(text);
+  return thinkingLevel ? { thinkingLevel } : {};
+}
+
+async function settingControls(scope: Locator) {
+  const elements = scope.locator(settingsSelector).filter({ visible: true });
+  const rows = await elements.evaluateAll(nodes => nodes.map(node => {
+    const states = ["aria-checked", "aria-selected", "aria-pressed", "data-state"]
+      .map(k => node.getAttribute(k) ?? "");
+    const active = states.some(v => /^(on|checked|active|selected|true)$/i.test(v));
+    const inactive = states.some(v => /^(off|unchecked|inactive|unselected|false)$/i.test(v));
+    return {
+      labels: [node.getAttribute("aria-label"), (node as HTMLElement).innerText, node.getAttribute("title")],
+      selected: inactive ? false : active ? true : null,
+      dropdown: node.matches("[role=combobox],[aria-haspopup],button:not([role])"),
+    };
+  }));
+  return rows.map(({ labels, ...state }, index) => {
+    const value: FlowSettingsSnapshot = {};
+    for (const label of labels) {
+      if (label) Object.assign(value, parseSetting(label));
+    }
+    return { ...state, value, locator: elements.nth(index) };
+  });
+}
+
+function sameSetting(a: unknown, b: unknown) {
+  return typeof a === "string" && typeof b === "string"
+    ? normalizeModelName(a).toLowerCase() === normalizeModelName(b).toLowerCase()
+    : a === b;
+}
+
+function sameProject(page: Page, projectUrl: string) {
+  const actual = new URL(page.url());
+  const target = new URL(projectUrl);
+  return actual.origin === target.origin && actual.pathname.replace(/\/$/, "") === target.pathname.replace(/\/$/, "");
+}
+
+async function promptValue(box: Locator) {
+  return box.evaluate(el => el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement
+    ? el.value : (el as HTMLElement).innerText).then(value => value.replace(/\r\n/g, "\n"));
+}
+
+async function attachedCards(page: Page, box: Locator) {
+  const form = box.locator("xpath=ancestor::*[self::form or @data-flow-composer][1]");
+  const root = await form.count() ? form : page.locator("body");
+  const cards = page.locator("[data-flow-attached-ref], [data-attached-asset]")
+    .or(root.locator("[aria-label^='移除'], [aria-label^='remove ' i], [aria-label='remove' i]"))
+    .filter({ visible: true });
+  return cards.evaluateAll(nodes => nodes.filter(el => !nodes.some(other => other !== el && other.contains(el)))
+    .map(el => {
+      const attrs = ["data-flow-attached-ref", "data-attached-asset", "data-filename", "data-file-name", "title", "alt", "aria-label"];
+      return [(el as HTMLElement).innerText, ...[el, ...el.querySelectorAll("img, [title], [aria-label], [data-filename], [data-file-name]")]
+        .flatMap(n => attrs.map(attr => n.getAttribute(attr) || ""))]
+        .flatMap(v => [v.trim(), v.trim().replace(/^(?:remove(?: (?:asset|attachment|image|reference))?|移除(?:素材|图片|参考图)?)[:：\s]*/i, "")]);
+    }));
+}
+
+async function checkCards(page: Page, box: Locator, expected: string[], allowPending = false) {
+  const cards = await attachedCards(page, box);
+  if (cards.length > expected.length || cards.some((labels, i) => !labels.includes(expected[i]))) {
+    throw unverified("Unexpected attachment or filename in the composer.");
+  }
+  if (cards.length === expected.length) return true;
+  if (allowPending && cards.length === expected.length - 1) return false;
+  throw unverified("Missing attachment in the composer.");
+}
+
+async function attachReference(page: Page, box: Locator, uploadPath: string, names: string[], signal?: AbortSignal) {
+  const name = names[names.length - 1];
+  const add = page.getByRole("button", { name: /在提示框中添加素材|添加素材|add.*asset/i });
+  if (await add.count()) await add.click();
+  const candidates = page.getByText(name, { exact: true }).filter({ visible: true });
+  if (await candidates.count() || await page.getByAltText(name, { exact: true }).count() ||
+      await page.getByTitle(name, { exact: true }).count()) throw unverified("An asset with this name already exists: " + name);
+  const label = /上传媒体|上传图片|upload\s*上传|upload\s*media|upload\s*image|^upload$/i;
+  const upload = page.getByRole("button", { name: label }).or(page.getByRole("menuitem", { name: label }));
+  await upload.waitFor({ state: "visible", timeout: 10000 });
+  const [chooser] = await Promise.all([page.waitForEvent("filechooser", { timeout: 15000 }), upload.click()]);
+  await chooser.setFiles(uploadPath);
+  let selected = false;
+  let confirmed = false;
+  const deadline = Date.now() + 35000;
+  for (let poll = 0; poll < 70 && Date.now() < deadline; poll++) {
+    signal?.throwIfAborted();
+    await page.waitForTimeout(500);
+    if (await checkCards(page, box, names, true)) return;
+    if (!selected && await candidates.count()) {
+      if (await candidates.count() !== 1) throw unverified("Multiple assets match " + name);
+      await candidates.click();
+      selected = true;
+      if (await checkCards(page, box, names, true)) return;
+    }
+    if (selected && !confirmed) {
+      const confirm = page.getByRole("button", { name: /添加到提示|add to prompt/i });
+      if (await confirm.count() === 1 && await confirm.isEnabled()) {
+        await confirm.click();
+        confirmed = true;
+      }
+    }
+  }
+  throw unverified("No matching attachment for " + name);
 }
 
 const CREDIT_ACTION = /^(generate|create|生成|制作|产生)(\s|$)/i;
@@ -326,7 +512,7 @@ export class FlowBrowserAdapter {
         }
         const downloadControl = page.getByRole("button", { name: /Download|下载/i }).first();
         let download: Download | undefined;
-        if (await downloadControl.isVisible().catch(() => false)) {
+        if (openedDetail && await downloadControl.isVisible().catch(() => false)) {
             download = await Promise.all([
                 page.waitForEvent("download", { timeout: 10_000 }).catch(() => undefined),
                 downloadControl.click(),
@@ -346,11 +532,11 @@ export class FlowBrowserAdapter {
             return { ...saved, media, bytes: (await stat(saved.path)).size };
         }
         // Fallback: fetch full-res image directly from browser session if lightbox download button wasn't exposed
-        if (media.href && /^https:\/\/([a-z0-9-]+\.)*(googleusercontent\.com|googleapis\.com|google\.com)\//i.test(media.href)) {
+        if (media.href && !media.href.includes("/edit/") && /^https:\/\/([a-z0-9-]+\.)*(googleusercontent\.com|googleapis\.com|google\.com)\//i.test(media.href)) {
             const res = await page.context().request.get(media.href);
             if (res.ok()) {
                 const buf = await res.body();
-                if (buf.length > 1024) {
+                if (buf.length > 1024 && /^image\//i.test(res.headers()["content-type"] ?? "")) {
                     const destinationDir = path.resolve(input.destinationDir);
                     await mkdir(destinationDir, { recursive: true });
                     const ext = (res.headers()["content-type"] ?? "").includes("png") ? ".png" : ".jpg";
@@ -365,116 +551,282 @@ export class FlowBrowserAdapter {
             throw new Error("Flow media detail page does not expose a visible Download control.");
         throw new Error("Flow did not produce a download.");
     }
-  async runImageJob(input:ImageInput) {
-    let state: "not_submitted"|"unknown"|"submitted"|"download_failed"="not_submitted";
-    const downloads: {path:string;bytes:number;tileId:string;sourceUrl:string}[]=[];
+  capabilities() {
+    return ADAPTER_CAPABILITIES;
+  }
+
+  private async settingsPanel(page: Page) {
+    const explicit = page.locator("[data-flow-settings-panel]:visible");
+    return await explicit.count() ? explicit : page.locator("[role=dialog]:visible, [role=menu]:visible");
+  }
+
+  private async readSettingsPanel(panel: Locator, trigger: Locator): Promise<FlowSettingsSnapshot> {
+    const controls = await settingControls(panel);
+    const summary = await trigger.evaluate(el => [el.getAttribute("aria-label"), (el as HTMLElement).innerText].join(" "));
+    const observed: FlowSettingsSnapshot = {};
+    for (const key of settingKeys) {
+      const choices = controls.filter(c => c.value[key] != null);
+      const selected = choices.filter(c => c.selected);
+      // 只有单独显示当前值的下拉按钮可代替选中态，不能从选项列表猜测。
+      if (!selected.length && choices.length === 1 && choices[0].selected === null &&
+          choices[0].dropdown && (key === "model" || key === "aspect")) selected.push(choices[0]);
+      const values = new Set(selected.map(c => c.value[key]));
+      if (values.size > 1) throw mismatch("Conflicting selections for " + key);
+      let value = selected[0]?.value[key] ?? null;
+      if (!choices.length) {
+        if (key === "model") value = summary.match(/Nano\s*Banana(?:\s+(?:Pro|\d+(?:\.\d+)?))?|Imagen\s*\d+(?:\.\d+)?/i)?.[0] ?? null;
+        if (key === "aspect") value = summary.match(/\b\d+:\d+\b/)?.[0] ?? null;
+        if (key === "resolution") value = summary.match(/\b[12]K\b/i)?.[0].toUpperCase() ?? null;
+        if (key === "candidateCount") value = Number(summary.match(/[x×]\s*([1-4])\b/i)?.[1]) || null;
+      }
+      Object.assign(observed, { [key]: value });
+    }
+    if (!observed.mode && !controls.some(c => c.value.mode) && /^Nano\s*Banana/i.test(observed.model ?? "")) {
+      observed.mode = "image";
+    }
+    return observed;
+  }
+
+  private async verifyImageSettings(page: Page, requested: FlowSettingsSnapshot, apply: boolean) {
+    const explicit = page.locator("[data-flow-settings-trigger]:visible");
+    const named = page.getByRole("button", { name: /设置触发器|模型设置|生成设置|^设置$|^(?:model\s*|generation\s*)?settings(?:\s*trigger)?$/i });
+    const trigger = await explicit.count() ? explicit : await named.count() ? named :
+      page.getByRole("button", { name: /Nano\s*Banana|Imagen/i })
+        .and(page.locator("button:not([role=dialog] *, [role=menu] *, [data-flow-settings-panel] *)"));
+    if (await trigger.count() !== 1) throw mismatch("Expected one settings trigger.");
+    let panel = await this.settingsPanel(page);
+    if (!await panel.count()) {
+      await trigger.click({ timeout: 3000 });
+      await page.locator("[data-flow-settings-panel]:visible, [role=dialog]:visible, [role=menu]:visible")
+        .first().waitFor({ timeout: 3000 }).catch(() => { throw mismatch("Settings panel did not open."); });
+      panel = await this.settingsPanel(page);
+    }
+    if (await panel.count() !== 1) throw mismatch("Ambiguous settings panel.");
     try {
-        input.signal?.throwIfAborted();
-        const startedAt = Date.now();
-        const page = await this.ensurePage();
-        this.validateFlowProjectUrl(input.projectUrl);
-        if (new URL(page.url()).origin !== new URL(input.projectUrl).origin || new URL(page.url()).pathname.replace(/\/$/, "") !== new URL(input.projectUrl).pathname.replace(/\/$/, "")) {
-            await page.goto(input.projectUrl, { waitUntil: "domcontentloaded", timeout: 45_000 });
-            await page.waitForTimeout(3_000);
-        }
-        // Wait for composer to hydrate
-        const addAssetBtn = page.getByRole("button", { name: /在提示框中添加素材|add.*asset/i }).first();
-        await addAssetBtn.waitFor({ state: "visible", timeout: 25_000 }).catch(() => undefined);
-        // Ensure direct Image composer rather than Flow Agent chat mode
-        const bodySnap = await page.locator("body").innerText().catch(() => "");
-        if (!bodySnap.includes("Nano Banana") && bodySnap.includes("接下来做什么")) {
-            const modeBtn = page.getByRole("button", { name: /Flow 智能体/i }).first();
-            if (await modeBtn.isVisible().catch(() => false)) {
-                await modeBtn.click();
-                await page.waitForTimeout(1_000);
-            }
-        }
-        // Clear any leftover reference/prompt from prior run
-        const clearBtn = page.getByRole("button", { name: /清除提示|clear prompt/i }).first();
-        if (await clearBtn.isVisible().catch(() => false)) {
-            await clearBtn.click().catch(() => undefined);
-            await page.waitForTimeout(400);
-        }
-        // Upload & attach reference image if provided
-        if (input.referenceFilePath) {
-            const absolute = path.resolve(input.referenceFilePath);
-            await access(absolute);
-            const baseName = path.basename(absolute);
-            if (await addAssetBtn.isVisible().catch(() => false)) {
-                await addAssetBtn.click();
-                await page.waitForTimeout(800);
-            }
-            const uploadBtn = page
-                .getByRole("button", { name: /上传媒体|upload\s*上传|upload\s*media|upload\s*image|^upload$/i })
-                .or(page.getByRole("menuitem", { name: /上传媒体|upload\s*上传|upload\s*media|upload\s*image|^upload$/i }))
-                .last();
-            await uploadBtn.waitFor({ state: "visible", timeout: 10_000 });
-            const [chooser] = await Promise.all([
-                page.waitForEvent("filechooser", { timeout: 15_000 }),
-                uploadBtn.click(),
-            ]);
-            await chooser.setFiles(absolute);
-            // Wait until upload finishes (button contains baseName and NOT "正在上传")
-            const uploadDeadline = Date.now() + 35_000;
-            let attached = false;
-            while (Date.now() < uploadDeadline) {
-                await page.waitForTimeout(1_000);
-                const candidate = page.getByText(baseName, { exact: false }).first();
-                if (await candidate.isVisible().catch(() => false)) {
-                    const txt = (await candidate.innerText().catch(() => "")).trim();
-                    if (txt && !/正在上传|uploading/i.test(txt)) {
-                        await candidate.click();
-                        await page.waitForTimeout(500);
-                        const confirmAttach = page.getByRole("button", { name: /添加到提示|add to prompt/i }).first();
-                        if (await confirmAttach.isVisible().catch(() => false)) {
-                            await confirmAttach.click();
-                            await page.waitForTimeout(1_000);
-                        }
-                        attached = true;
-                        break;
-                    }
-                }
-            }
-            if (!attached)
-                throw new Error(`Uploaded "${baseName}" did not finish attaching within 35s.`);
-        }
-        // Capture baseline AFTER reference upload so the reference tile itself is excluded
-        const baselineIds = new Set((await this.inspectMedia()).flatMap((m) => [m.tileId, m.providerMediaId].filter(Boolean)));
-        if(!isFlowUrl(page.url()))throw Error("Unexpected project origin");
-        const textbox=await promptControl(page);
-        await textbox.fill(input.prompt);
-        const submit=await submitControl(page,textbox);
-        input.signal?.throwIfAborted();
-        state="unknown";
-        await submit.click({timeout:15000});
-        state="submitted";
-        const deadline=Date.now()+Math.max(20,input.timeoutSeconds??180)*1000;
-        const count=input.downloadAllCandidates?2:1;
-        const found=new Map<string,FlowMediaItem>();
-        let polls=0;
-        while(Date.now()<deadline && found.size<count){
-          input.signal?.throwIfAborted();
-          await page.waitForTimeout(Math.max(3,input.pollIntervalSeconds??6)*1000);
-          polls++;
-          for(const m of (await this.inspectMedia()).slice(0,4)){
-            const key=m.providerMediaId||m.tileId;
-            if(m.kind==="image" && key && !baselineIds.has(m.tileId) && !baselineIds.has(key))found.set(key,m);
+      if (apply) {
+        for (const key of settingKeys) {
+          const target = requested[key];
+          if (target == null) continue;
+          const current = await this.readSettingsPanel(panel, trigger);
+          if (sameSetting(current[key], target)) continue;
+          const options = (await settingControls(panel)).filter(c => c.value[key] != null);
+          let matches = options.filter(c => sameSetting(c.value[key], target));
+          if (!matches.length && options.length === 1 && options[0].dropdown &&
+              options[0].selected === null && (key === "model" || key === "aspect")) {
+            await options[0].locator.click({ timeout: 3000 });
+            await page.waitForTimeout(250);
+            const menus = page.locator("[role=listbox]:visible, [role=menu]:visible, [data-flow-settings-panel]:visible, [role=dialog]:visible");
+            matches = (await settingControls(menus)).filter(c => sameSetting(c.value[key], target));
           }
+          if (matches.length !== 1) throw mismatch("Expected one available option for " + key + "=" + target);
+          await matches[0].locator.click({ timeout: 3000 });
+          await page.waitForTimeout(200);
         }
-        const parsed=path.parse(input.fileName);
-        const items=[...found.values()].slice(0,count).map((m,i)=>({mediaId:m.tileId,fileName:i?parsed.name+"_b"+(parsed.ext||".png"):input.fileName}));
-        for (const [i,item] of items.entries()){
+      }
+      if (await panel.count() !== 1) throw mismatch("Settings panel disappeared.");
+      return await this.readSettingsPanel(panel, trigger);
+    } catch (error) {
+      if (error instanceof Error && "code" in error) throw error;
+      throw mismatch("Could not verify settings controls.");
+    } finally {
+      if (await panel.count() === 1) {
+        await trigger.click({ timeout: 3000 }).catch(() => { throw mismatch("Could not close settings."); });
+        await panel.waitFor({ state: "hidden", timeout: 2000 }).catch(() => { throw mismatch("Settings remained open."); });
+      }
+    }
+  }
+
+  private assertObservedSettings(requested: FlowSettingsSnapshot, observed: FlowSettingsSnapshot): void {
+    if (requested.mode && observed.mode !== requested.mode) {
+      throw Object.assign(new Error(`SETTINGS_MISMATCH: expected mode=${requested.mode}, observed=${observed.mode ?? "unknown"}.`), { code: "SETTINGS_MISMATCH", requested, observed });
+    }
+    if (requested.model) {
+      const want = normalizeModelName(requested.model).toLowerCase();
+      const got = observed.model ? normalizeModelName(observed.model).toLowerCase() : "";
+      if (got !== want) {
+        throw Object.assign(new Error(`SETTINGS_MISMATCH: expected model="${requested.model}", observed="${observed.model ?? "unknown"}". Refusing silent fallback.`), { code: "SETTINGS_MISMATCH", requested, observed });
+      }
+    }
+    if (requested.aspect && observed.aspect?.trim() !== requested.aspect.trim()) {
+      throw Object.assign(new Error(`SETTINGS_MISMATCH: expected aspect=${requested.aspect}, observed=${observed.aspect ?? "unknown"}.`), { code: "SETTINGS_MISMATCH", requested, observed });
+    }
+    if (requested.resolution && observed.resolution !== requested.resolution) {
+      throw Object.assign(new Error(`SETTINGS_MISMATCH: expected resolution=${requested.resolution}, observed=${observed.resolution ?? "unknown"}.`), { code: "SETTINGS_MISMATCH", requested, observed });
+    }
+    if (requested.thinkingLevel && observed.thinkingLevel !== requested.thinkingLevel) {
+      throw Object.assign(new Error(`SETTINGS_MISMATCH: expected thinkingLevel=${requested.thinkingLevel}, observed=${observed.thinkingLevel ?? "unknown"}.`), { code: "SETTINGS_MISMATCH", requested, observed });
+    }
+    if (requested.candidateCount != null && observed.candidateCount !== requested.candidateCount) {
+      throw Object.assign(new Error(`SETTINGS_MISMATCH: expected candidateCount=x${requested.candidateCount}, observed=${observed.candidateCount ?? "unknown"}.`), { code: "SETTINGS_MISMATCH", requested, observed });
+    }
+  }
+
+  private imageJobRunning = false;
+
+  async runImageJob(input: ImageInput) {
+    if (this.imageJobRunning) {
+      throw Object.assign(new Error("A Flow image job is already running."), { code: "IMAGE_JOB_BUSY", state: "not_submitted" });
+    }
+    this.imageJobRunning = true;
+    let state: "not_submitted" | "unknown" | "submitted" = "not_submitted";
+    const downloads: { path: string; bytes: number; tileId: string; sourceUrl: string }[] = [];
+    const tempDirs: string[] = [];
+    const startedAt = Date.now();
+    const verify = Boolean(input.verifySettings || input.model || input.aspect || input.resolution || input.thinkingLevel || input.candidateCount != null);
+    const expectedCount = input.candidateCount ?? (input.downloadAllCandidates ? 2 : 1);
+    const requestedSettings: FlowSettingsSnapshot = verify ? {
+      mode: "image",
+      ...(input.model && { model: input.model }),
+      ...(input.aspect && { aspect: input.aspect }),
+      ...(input.resolution && { resolution: input.resolution }),
+      ...(input.thinkingLevel && { thinkingLevel: input.thinkingLevel }),
+      ...(input.candidateCount != null && { candidateCount: input.candidateCount }),
+    } : {};
+    let observedSettings: FlowSettingsSnapshot = {};
+    const attachedReferences: Array<{ index: number; role: string; uploadName: string; path: string; sha256?: string }> = [];
+    try {
+      input.signal?.throwIfAborted();
+      const refs = (input.referenceFilePaths ?? []).map(ref => typeof ref === "string" ? { path: ref } : ref);
+      if (input.referenceFilePath && refs.length) throw unverified("Use only one reference input format.");
+      if (input.referenceFilePath) refs.push({ path: input.referenceFilePath });
+      if (refs.length > ADAPTER_CAPABILITIES.maxReferences) {
+        throw Object.assign(new Error("Flow accepts at most three reference images."), { code: "TOO_MANY_REFERENCES" });
+      }
+      const names = refs.map(ref => ref.uploadName ?? ("flow-" + randomUUID() + path.extname(ref.path)));
+      if (names.some(n => !n.trim() || n !== n.trim() || /[\\/:*?"<>|\x00-\x1f]|[.]$/.test(n)) ||
+          new Set(names.map(n => n.toLowerCase())).size !== names.length) {
+        throw unverified("Upload names must be unique, safe filenames.");
+      }
+      for (const ref of refs) await access(path.resolve(ref.path));
+      this.validateFlowProjectUrl(input.projectUrl);
+      const page = await this.ensurePage();
+      if (!sameProject(page, input.projectUrl)) {
+        await page.goto(input.projectUrl, { waitUntil: "domcontentloaded", timeout: 45000 });
+        await page.waitForTimeout(3000);
+      }
+      const guardProject = () => {
+        if (!sameProject(page, input.projectUrl)) throw Error("Unexpected Flow project.");
+      };
+      guardProject();
+      const prompt = input.prompt.replace(/\r\n/g, "\n");
+      const guardDraft = async (box: Locator) => {
+        const text = await promptValue(box);
+        if (text.trim() && text !== prompt) {
+          throw Object.assign(new Error("Existing Flow prompt left intact."), { code: "PROMPT_DRAFT_CONFLICT" });
+        }
+        return text;
+      };
+      // 切换模式、上传或写入提示词前，先保护未知草稿和已有附件。
+      let box = await promptControl(page);
+      await guardDraft(box);
+      await checkCards(page, box, []);
+      const agent = page.getByRole("button", { name: /Flow 智能体|Flow Agent/i });
+      const body = await page.locator("body").innerText();
+      if (await agent.count() === 1 && !/Nano Banana/i.test(body) && /接下来做什么|what.s next/i.test(body)) {
+        await agent.click();
+        await page.waitForTimeout(1000);
+        box = await promptControl(page);
+        await guardDraft(box);
+        await checkCards(page, box, []);
+      }
+      const checkSettings = async (apply: boolean) => {
+        if (!verify) return;
+        observedSettings = await this.verifyImageSettings(page, requestedSettings, apply);
+        this.assertObservedSettings(requestedSettings, observedSettings);
+      };
+      await checkSettings(true);
+      for (const [idx, ref] of refs.entries()) {
+        input.signal?.throwIfAborted();
+        guardProject();
+        const absolute = path.resolve(ref.path);
+        const uploadName = names[idx];
+        const dir = await mkdtemp(path.join(tmpdir(), "flow-ref-"));
+        tempDirs.push(dir);
+        const uploadPath = path.join(dir, uploadName);
+        await copyFile(absolute, uploadPath);
+        try {
+          await attachReference(page, box, uploadPath, names.slice(0, idx + 1), input.signal);
+        } catch (error) {
           input.signal?.throwIfAborted();
-          try {
-            const saved=await this.downloadMedia({...item,projectUrl:input.projectUrl,destinationDir:input.destinationDir});
-            downloads.push({path:saved.path,bytes:saved.bytes,tileId:item.mediaId,sourceUrl:saved.sourceUrl});
-          }catch{
-            return {state:"download_failed" as const,status:"download_failed",downloads,pending:items.slice(i),polls};
-          }
+          if (error instanceof Error && "code" in error) throw error;
+          throw unverified("Could not upload and verify " + uploadName);
         }
-        return {state,status:downloads.length===count?"complete":"timeout",candidateCount:found.size,downloads,polls,elapsedMs:Date.now()-startedAt};
-    } catch(e) {
-      throw Object.assign(e instanceof Error?e:Error("Flow failure"),{state});
+        attachedReferences.push({ index: idx + 1, role: ref.role ?? "reference", uploadName, path: absolute, sha256: ref.sha256 });
+      }
+      guardProject();
+      box = await promptControl(page);
+      if (await guardDraft(box) !== prompt) await box.fill(input.prompt);
+      const baseline = await this.inspectMedia();
+      const baselineIds = new Set(baseline.flatMap(m => [m.tileId, m.providerMediaId].filter(Boolean)));
+      // 上传、输入和媒体扫描均结束后只读复核，避免重新选择掩盖了设置重置。
+      await checkSettings(false);
+      const submit = await submitControl(page, box);
+      await checkCards(page, box, names);
+      if ((await promptValue(box)).trim() !== prompt.trim()) throw Error("Flow prompt changed before submit.");
+      guardProject();
+      input.signal?.throwIfAborted();
+      state = "unknown";
+      const submittedAt = new Date().toISOString();
+      await submit.click({ timeout: 15000 });
+      state = "submitted";
+      const deadline = Date.now() + Math.max(20, input.timeoutSeconds ?? 180) * 1000;
+      const found = new Map<string, FlowMediaItem>();
+      let polls = 0;
+      let settling = false;
+      while (Date.now() < deadline) {
+        input.signal?.throwIfAborted();
+        await page.waitForTimeout((settling ? 1 : Math.max(3, input.pollIntervalSeconds ?? 6)) * 1000);
+        guardProject();
+        input.signal?.throwIfAborted();
+        polls++;
+        for (const m of await this.inspectMedia()) {
+          const key = m.providerMediaId || m.tileId;
+          if (m.kind !== "image" || names.includes(m.title) || !key || baselineIds.has(m.tileId) || baselineIds.has(key)) continue;
+          if (m.providerMediaId && found.get(m.tileId)?.providerMediaId == null) found.delete(m.tileId);
+          if (!m.providerMediaId && [...found.values()].some(v => v.tileId === m.tileId)) continue;
+          found.set(key, m);
+        }
+        if (found.size > expectedCount || settling || (input.strictAttribution === false && found.size === expectedCount)) break;
+        settling = found.size === expectedCount;
+      }
+      const details = {
+        jobId: input.jobId, expectedCount, candidateCount: found.size, requestedSettings, observedSettings,
+        settingsVerified: verify, actualModel: observedSettings.model ?? null, actualAspect: observedSettings.aspect ?? null,
+        actualResolution: observedSettings.resolution ?? null, actualThinkingLevel: observedSettings.thinkingLevel ?? null,
+        attachedReferences, submittedAt, polls,
+      };
+      if (found.size > expectedCount) {
+        return {
+          ...details, state: "ambiguous_output" as const, status: "ambiguous_output", code: "AMBIGUOUS_OUTPUT",
+          ambiguousMedia: [...found.values()], downloads, elapsedMs: Date.now() - startedAt,
+        };
+      }
+      const parsed = path.parse(input.fileName);
+      const items = [...found.values()].map((m, i) => ({
+        mediaId: m.tileId,
+        fileName: i ? parsed.name + "_" + (i + 1) + (parsed.ext || ".png") : input.fileName,
+      }));
+      for (const [i, item] of items.entries()) {
+        try {
+          input.signal?.throwIfAborted();
+          const saved = await this.downloadMedia({ ...item, projectUrl: input.projectUrl, destinationDir: input.destinationDir });
+          downloads.push({ path: saved.path, bytes: saved.bytes, tileId: item.mediaId, sourceUrl: saved.sourceUrl });
+        } catch {
+          return {
+            ...details, state: "download_failed" as const, status: "download_failed",
+            downloads, pending: items.slice(i), elapsedMs: Date.now() - startedAt,
+          };
+        }
+      }
+      return {
+        ...details, state, status: downloads.length === expectedCount ? "complete" : "timeout",
+        resultMediaIds: downloads.map(d => d.tileId), downloads, elapsedMs: Date.now() - startedAt,
+      };
+    } catch (e) {
+      throw Object.assign(e instanceof Error ? e : Error("Flow failure"), { state, requestedSettings, observedSettings, attachedReferences });
+    } finally {
+      this.imageJobRunning = false;
+      for (const dir of tempDirs) await rm(dir, { recursive: true, force: true }).catch(() => undefined);
     }
   }
 
@@ -586,9 +938,9 @@ export class FlowBrowserAdapter {
     let lastMatches: FlowMediaItem[] = [];
     for (let attempt = 0; attempt < 10; attempt += 1) {
       const items = await this.inspectMedia();
-      lastMatches = items.filter((item) =>
-        (input.mediaId && (item.tileId === input.mediaId || item.providerMediaId === input.mediaId)) ||
-        (normalizedTitle && item.title.toLocaleLowerCase().includes(normalizedTitle)));
+      lastMatches = items.filter(item => input.mediaId
+        ? item.tileId === input.mediaId || item.providerMediaId === input.mediaId
+        : normalizedTitle && item.title.toLocaleLowerCase().includes(normalizedTitle));
       if (lastMatches.length === 1) return lastMatches[0];
       if (lastMatches.length > 1) break;
       await (await this.ensurePage()).waitForTimeout(2_000);

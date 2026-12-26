@@ -4,9 +4,48 @@ import { existsSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 
 import type { Config } from "./config.js";
-import { FlowBrowserAdapter } from "./flow-adapter.js";
+import { ADAPTER_CAPABILITIES, FlowBrowserAdapter, type ImageInput, type ReferenceInput } from "./flow-adapter.js";
 import { sha256File, validateMedia } from "./media-validator.js";
 import { StateStore } from "./state.js";
+
+type ImageFields = Omit<ImageInput, "projectUrl" | "signal">;
+const nonempty = z.string().trim().min(1);
+const referenceFields = {
+  path: nonempty,
+  role: nonempty.optional(),
+  uploadName: nonempty.optional(),
+  sha256: nonempty.optional(),
+  referenceId: z.number().int().nonnegative().optional(),
+} satisfies { [K in keyof ReferenceInput]-?: z.ZodType<ReferenceInput[K]> };
+
+const imageFields = {
+  jobId: nonempty.optional(),
+  referenceFilePath: nonempty.optional(),
+  referenceFilePaths: z.array(z.union([nonempty, z.strictObject(referenceFields)]))
+    .max(ADAPTER_CAPABILITIES.maxReferences).optional(),
+  model: nonempty.optional(),
+  aspect: nonempty.optional(),
+  resolution: z.enum(ADAPTER_CAPABILITIES.resolutions).optional(),
+  thinkingLevel: z.enum(ADAPTER_CAPABILITIES.thinkingLevels).optional(),
+  candidateCount: z.literal(ADAPTER_CAPABILITIES.candidateCounts).optional(),
+  verifySettings: z.boolean().optional(),
+  strictAttribution: z.boolean().optional().describe("Wait for a confirmation poll by default. Excess candidates always block downloads."),
+  prompt: z.string().min(1).regex(/\S/),
+  destinationDir: nonempty,
+  fileName: nonempty,
+  downloadAllCandidates: z.boolean().default(true),
+  timeoutSeconds: z.number().int().min(20).max(600).default(180),
+  pollIntervalSeconds: z.number().int().min(3).max(30).default(6),
+} satisfies { [K in keyof ImageFields]-?: z.ZodType<ImageFields[K]> };
+
+export const imageJobSchema = z.strictObject({
+  projectId: z.string().uuid(),
+  ...imageFields,
+  userApprovedCreditSpend: z.literal(true),
+}).refine(value => !value.referenceFilePath || !value.referenceFilePaths?.length, {
+  message: "Use referenceFilePath or referenceFilePaths, not both.",
+  path: ["referenceFilePaths"],
+});
 
 function response(value: unknown) {
   return {
@@ -46,6 +85,7 @@ export function createGoogleFlowServer(config: Config) {
       return response({
         status: store.health().integrity === "ok" && existsSync(config.browserExecutable) && ffprobeCheck.status === 0 ? "healthy" : "degraded",
         version: "1.0.0",
+        capabilities: flow.capabilities(),
         database: store.health(),
         browserExecutable: { path: config.browserExecutable, exists: existsSync(config.browserExecutable) },
         ffprobe: { command: ffprobe, available: ffprobeCheck.status === 0 },
@@ -521,26 +561,21 @@ export function createGoogleFlowServer(config: Config) {
 
     server.registerTool("flow_run_image_job", {
         title: "Run end-to-end Google Flow image job in one call",
-        description: "Upload reference (optional), attach to prompt, submit Nano Banana generation, wait for top newest outputs, and download 2K result(s) locally in one compact low-token tool call.",
-        inputSchema: z.object({
-            projectId: z.string().uuid(),
-            referenceFilePath: z.string().min(1).optional(),
-            prompt: z.string().min(1),
-            destinationDir: z.string().min(1),
-            fileName: z.string().min(1),
-            downloadAllCandidates: z.boolean().default(true),
-            timeoutSeconds: z.number().int().min(20).max(600).default(180),
-            pollIntervalSeconds: z.number().int().min(3).max(30).default(6),
-            userApprovedCreditSpend: z.literal(true),
-        }),
+        description: "Configure and verify Flow image settings (model, aspect, 2K, thinking level, count), attach 1-3 references in order, submit generation once, guard against ambiguous cross-task outputs, and download result(s) locally.",
+        inputSchema: imageJobSchema,
         annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
-    }, async ({ projectId, ...input }) => {
+    }, async ({ projectId, userApprovedCreditSpend: _approved, ...input }, context) => {
         await projectGuard(projectId);
         const state = await store.read();
         const project = state.projects.find((item) => item.id === projectId);
-        if (!project?.flowProjectUrl)
-            throw new Error("Project has no linked Google Flow URL.");
-        const result = await flow.runImageJob({ ...input, projectUrl: project.flowProjectUrl });
+        if (!project?.flowProjectUrl) throw new Error("Project has no linked Google Flow URL.");
+        let result;
+        try {
+            result = await flow.runImageJob({ ...input, projectUrl: project.flowProjectUrl, signal: context.mcpReq.signal });
+        } catch (error) {
+            if (!(error instanceof Error && "state" in error)) throw error;
+            return { ...response({ ...error, message: error.message }), isError: true };
+        }
         for (const dl of result.downloads ?? []) {
             await store.registerAsset({
                 projectId,
