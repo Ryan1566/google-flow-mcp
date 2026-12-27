@@ -250,7 +250,8 @@ async function attachedCards(page: Page, box: Locator): Promise<AttachedCard[]> 
   const cards = page.locator("[data-flow-attached-ref], [data-attached-asset], flow-ingredient-chip.reference-ingredient-chip, flow-ingredient-chip")
     .or(root.locator("[aria-label^='移除'], [aria-label^='remove ' i], [aria-label='remove' i]"))
     .filter({ visible: true });
-  return cards.evaluateAll(nodes => nodes.filter(el => !nodes.some(other => other !== el && other.contains(el)))
+  return cards.evaluateAll(nodes => nodes
+    .filter(el => !el.closest(".cdk-overlay-pane") && !nodes.some(other => other !== el && other.contains(el)))
     .map(el => {
       const attrs = ["data-flow-attached-ref", "data-attached-asset", "data-filename", "data-file-name", "title", "alt", "aria-label"];
       const labels = [(el as HTMLElement).innerText, ...[el, ...el.querySelectorAll("img, [title], [aria-label], [data-filename], [data-file-name]")]
@@ -258,7 +259,9 @@ async function attachedCards(page: Page, box: Locator): Promise<AttachedCard[]> 
         .flatMap(v => [v.trim(), v.trim().replace(/^(?:remove(?: (?:asset|attachment|image|reference))?|移除(?:素材|图片|参考图)?)[:：\s]*/i, "")]);
       const isIngredient = el.tagName.toLowerCase() === "flow-ingredient-chip" || !!el.querySelector("img.chip-image");
       const imgSrc = isIngredient ? (el.querySelector("img")?.getAttribute("src") ?? null) : null;
-      const busy = el.getAttribute("aria-busy") === "true" || !!el.querySelector("[aria-busy='true']");
+      const ariaBusy = el.getAttribute("aria-busy") === "true" || !!el.querySelector("[aria-busy='true']");
+      // A live Flow <flow-ingredient-chip> whose <img> src has not hydrated yet is still loading, not a foreign attachment.
+      const busy = ariaBusy || (isIngredient && !imgSrc);
       return { labels, opaqueSrc: imgSrc, busy };
     }));
 }
@@ -266,23 +269,42 @@ async function attachedCards(page: Page, box: Locator): Promise<AttachedCard[]> 
 async function checkCards(page: Page, box: Locator, expected: BoundChip[], allowPending = false) {
   const cards = await attachedCards(page, box);
   if (cards.length > expected.length) {
-    throw unverified("Unexpected attachment or filename in the composer.");
+    throw unverified(`Unexpected attachment count in composer (expected <=${expected.length}, actual ${cards.length}).`);
   }
   for (let i = 0; i < cards.length; i++) {
     const card = cards[i];
     const want = expected[i];
     if (card.busy) {
       if (allowPending) return false;
-      throw unverified("Attachment chip is still busy.");
+      throw unverified(`Attachment chip at slot ${i + 1} is still busy.`);
     }
     const ok = want.opaqueSrc ? card.opaqueSrc === want.opaqueSrc : card.labels.includes(want.name);
     if (!ok) {
-      throw unverified("Unexpected attachment or filename in the composer.");
+      throw unverified(`Unexpected attachment or filename at slot ${i + 1} in the composer.`);
     }
   }
   if (cards.length === expected.length) return true;
   if (allowPending && cards.length === expected.length - 1) return false;
-  throw unverified("Missing attachment in the composer.");
+  throw unverified(`Missing attachment in the composer (expected ${expected.length}, actual ${cards.length}).`);
+}
+
+async function clickConfirmIfShown(page: Page, waitMs = 1200): Promise<boolean> {
+  const confirm = page.getByRole("button", { name: /添加到提示|add to prompt/i });
+  await confirm.first().waitFor({ state: "visible", timeout: waitMs }).catch(() => undefined);
+  if (await confirm.count() === 1 && await confirm.isEnabled()) {
+    await confirm.click();
+    return true;
+  }
+  return false;
+}
+
+async function ensureAssetPickerClosed(page: Page): Promise<void> {
+  const pane = page.locator(".cdk-overlay-pane:visible");
+  if (!await pane.count()) return;
+  await pane.first().waitFor({ state: "hidden", timeout: 1500 }).catch(async () => {
+    await page.keyboard.press("Escape").catch(() => undefined);
+    await pane.first().waitFor({ state: "hidden", timeout: 1500 }).catch(() => undefined);
+  });
 }
 
 async function attachReference(
@@ -296,10 +318,11 @@ async function attachReference(
   boundSoFar: BoundChip[],
   signal?: AbortSignal
 ): Promise<{ chip: BoundChip; stagedName: string; reused: boolean }> {
+  await ensureAssetPickerClosed(page);
   const add = page.getByRole("button", { name: /在提示框中添加素材|添加素材|add.*asset/i });
   if (await add.count()) {
     await add.click();
-    await page.waitForTimeout(250);
+    await page.waitForTimeout(300);
   }
   const exactFor = (n: string) => page.getByText(n, { exact: true }).filter({ visible: true });
   const optionFor = (n: string) => page.locator(".cdk-overlay-pane button[role=option], .cdk-overlay-pane .asset-item").filter({ hasText: n }).filter({ visible: true });
@@ -317,22 +340,31 @@ async function attachReference(
     if (target) {
       const txt = await target.innerText().catch(() => "");
       if (!/正在上传|uploading/i.test(txt)) {
+        const optImg = target.locator("img");
+        const optionThumbSrc = (await optImg.count()) ? await optImg.first().getAttribute("src", { timeout: 250 }).catch(() => null) : null;
+        // Prefer the live signed thumbnail URL from the unique matched option (Flow rotates /asb/ signed URLs over time).
+        const expectedSrc = optionThumbSrc ?? priorRecord.opaqueSrc ?? null;
         await target.click();
-        const confirm = page.getByRole("button", { name: /添加到提示|add to prompt/i });
-        if (await confirm.count() === 1 && await confirm.isEnabled()) await confirm.click();
+        await clickConfirmIfShown(page, 1200);
         const reuseDeadline = Date.now() + 12000;
         while (Date.now() < reuseDeadline) {
           signal?.throwIfAborted();
           await page.waitForTimeout(300);
           const cards = await attachedCards(page, box);
-          if (cards.length > boundSoFar.length + 1) throw unverified("Unexpected attachment or filename in the composer.");
+          if (cards.length > boundSoFar.length + 1) throw unverified(`Unexpected attachment count during reuse (expected ${boundSoFar.length + 1}, actual ${cards.length}).`);
+          for (let i = 0; i < Math.min(cards.length, boundSoFar.length); i++) {
+            const want = boundSoFar[i];
+            const ok = want.opaqueSrc ? cards[i].opaqueSrc === want.opaqueSrc : cards[i].labels.includes(want.name);
+            if (!ok) throw unverified(`Prior attachment at slot ${i + 1} changed during reuse.`);
+          }
           if (cards.length === boundSoFar.length + 1) {
             const newest = cards[cards.length - 1];
             if (newest.busy) continue;
-            const matched = priorRecord.opaqueSrc
-              ? newest.opaqueSrc === priorRecord.opaqueSrc && !boundSoFar.some(b => b.opaqueSrc === newest.opaqueSrc)
+            const matched = expectedSrc
+              ? newest.opaqueSrc === expectedSrc && !boundSoFar.some(b => b.opaqueSrc === newest.opaqueSrc)
               : newest.labels.includes(priorRecord.stagedName);
             if (matched) {
+              await ensureAssetPickerClosed(page);
               return {
                 chip: { name: priorRecord.stagedName, ...(newest.opaqueSrc ? { opaqueSrc: newest.opaqueSrc } : {}) },
                 stagedName: priorRecord.stagedName,
@@ -367,25 +399,31 @@ async function attachReference(
   await chooser.setFiles(uploadPath);
   let selected = false;
   let confirmed = false;
+  let pickedThumbSrc: string | null = null;
   const deadline = Date.now() + 45000;
   for (let poll = 0; poll < 90 && Date.now() < deadline; poll++) {
     signal?.throwIfAborted();
     await page.waitForTimeout(500);
     const cards = await attachedCards(page, box);
-    if (cards.length > boundSoFar.length + 1) throw unverified("Unexpected attachment or filename in the composer.");
+    if (cards.length > boundSoFar.length + 1) throw unverified(`Unexpected attachment count in composer (expected <=${boundSoFar.length + 1}, actual ${cards.length}).`);
     for (let i = 0; i < Math.min(cards.length, boundSoFar.length); i++) {
       const want = boundSoFar[i];
       const ok = want.opaqueSrc ? cards[i].opaqueSrc === want.opaqueSrc : cards[i].labels.includes(want.name);
-      if (!ok) throw unverified("Unexpected attachment or filename in the composer.");
+      if (!ok) throw unverified(`Prior attachment at slot ${i + 1} changed while binding slot ${boundSoFar.length + 1}.`);
     }
     if (cards.length === boundSoFar.length + 1) {
       const newest = cards[cards.length - 1];
       if (!newest.busy) {
-        if (newest.labels.includes(stagedName)) return { chip: { name: stagedName }, stagedName, reused: false };
-        if (selected && newest.opaqueSrc && !boundSoFar.some(b => b.opaqueSrc === newest.opaqueSrc)) {
+        if (newest.labels.includes(stagedName)) {
+          await ensureAssetPickerClosed(page);
+          return { chip: { name: stagedName }, stagedName, reused: false };
+        }
+        const thumbMatches = !pickedThumbSrc || newest.opaqueSrc === pickedThumbSrc;
+        if (selected && newest.opaqueSrc && thumbMatches && !boundSoFar.some(b => b.opaqueSrc === newest.opaqueSrc)) {
+          await ensureAssetPickerClosed(page);
           return { chip: { name: stagedName, opaqueSrc: newest.opaqueSrc }, stagedName, reused: false };
         }
-        throw unverified("Unexpected attachment or filename in the composer.");
+        throw unverified(`Unexpected attachment or filename at slot ${boundSoFar.length + 1} in the composer.`);
       }
       continue;
     }
@@ -395,8 +433,11 @@ async function attachReference(
       if (optCount === 1) {
         const optText = await optionCandidates.first().innerText().catch(() => "");
         if (!/正在上传|uploading/i.test(optText)) {
+          const optImg = optionCandidates.first().locator("img");
+          pickedThumbSrc = (await optImg.count()) ? await optImg.first().getAttribute("src", { timeout: 250 }).catch(() => null) : null;
           await optionCandidates.first().click();
           selected = true;
+          if (await clickConfirmIfShown(page, 600)) confirmed = true;
         }
       } else if (await exactCandidates.count()) {
         if (await exactCandidates.count() !== 1) throw unverified("Multiple assets match " + stagedName);
@@ -404,15 +445,12 @@ async function attachReference(
         if (!/正在上传|uploading/i.test(candText)) {
           await exactCandidates.first().click();
           selected = true;
+          if (await clickConfirmIfShown(page, 600)) confirmed = true;
         }
       }
     }
     if (selected && !confirmed) {
-      const confirm = page.getByRole("button", { name: /添加到提示|add to prompt/i });
-      if (await confirm.count() === 1 && await confirm.isEnabled()) {
-        await confirm.click();
-        confirmed = true;
-      }
+      if (await clickConfirmIfShown(page, 300)) confirmed = true;
     }
   }
   throw unverified("No matching attachment for " + stagedName);

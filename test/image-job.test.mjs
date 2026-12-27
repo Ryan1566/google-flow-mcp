@@ -885,3 +885,89 @@ test("content-addressed sha256 ref avoids prior library name collision and reuse
  assert.equal(r2.attachedReferences[0].reused,true);
  assert.equal(await page.evaluate(()=>window.uploads.length),1);
 });
+
+test("3-slot binding waits for delayed chip img.src hydration and async confirm button across reuse + 2 fresh uploads",async t=>{
+ const browser=await launchTestBrowser(t);
+ const html=`<!doctype html><meta charset="utf-8"><style>.hidden{display:none}</style>
+  <div class="prompt-box-body">
+    <div id="ingredient-bar"></div>
+    <div role="textbox" contenteditable="true" aria-label="您希望创作什么？" class="ProseMirror"></div>
+    <button type="button" id="add-asset" aria-label="在提示框中添加素材">add</button>
+    <button type="button" id="settings-trigger" class="settings-trigger-button" aria-label="设置触发器">🍌 Nano Banana 3 crop_square x1</button>
+    <button type="button" id="submit-btn" aria-label="开始生成">arrow_forward</button>
+  </div>
+  <div id="settings-pane" class="cdk-overlay-pane hidden">
+    <button type="button" role="radio" aria-checked="true">image 图片</button>
+    <button type="button" aria-haspopup="menu" aria-label="宽高比：1:1">1:1 arrow_drop_down</button>
+    <button type="button" aria-haspopup="menu" aria-label="选择模型系列">🍌 Nano Banana 3 arrow_drop_down</button>
+    <button type="button" role="radio" aria-checked="true">2K</button>
+    <button type="button" role="radio" aria-checked="true">高</button>
+    <button type="button" role="radio" aria-checked="true">x1</button>
+  </div>
+  <div id="asset-pane" class="cdk-overlay-pane hidden">
+    <button type="button" id="upload-btn">upload 上传媒体</button>
+    <input type="file" id="file-in" style="display:none">
+    <div id="confirm-wrap"></div>
+    <div id="asset-list"></div>
+  </div>
+  <script>
+    window.clicks=0; window.uploads=[]; let picked=null;
+    const sp=document.getElementById("settings-pane");
+    const ap=document.getElementById("asset-pane");
+    const cw=document.getElementById("confirm-wrap");
+    document.getElementById("settings-trigger").onclick=()=>sp.classList.toggle("hidden");
+    document.getElementById("add-asset").onclick=()=>{cw.innerHTML="";picked=null;ap.classList.remove("hidden");};
+    document.getElementById("upload-btn").onclick=()=>document.getElementById("file-in").click();
+    function selectOpt(tok){
+      picked=tok;
+      setTimeout(()=>{
+        cw.innerHTML='<button type="button" id="confirm-add">添加到提示</button>';
+        document.getElementById("confirm-add").onclick=()=>{
+          ap.classList.add("hidden"); cw.innerHTML="";
+          // Mount chip FIRST with aria-busy="false" and NO img src yet (hydration delay!), then populate src 250ms later
+          const chip=document.createElement("flow-ingredient-chip");
+          chip.className="reference-ingredient-chip";
+          chip.innerHTML='<button aria-label="素材" aria-busy="false"><img alt="素材图片" class="chip-image"></button>';
+          document.getElementById("ingredient-bar").appendChild(chip);
+          const url="https://flow.google.com/asb/"+picked+"=s512-rw";
+          setTimeout(()=>{chip.querySelector("img").setAttribute("src",url);},250);
+        };
+      },120);
+    }
+    document.getElementById("file-in").onchange=e=>{
+      const f=e.target.files[0]; if(!f)return;
+      window.uploads.push(f.name);
+      const tok="slot_"+window.uploads.length;
+      const opt=document.createElement("button");
+      opt.type="button"; opt.setAttribute("role","option"); opt.className="asset-item";
+      opt.innerHTML='<img class="asset-thumbnail-image" src="https://flow.google.com/asb/'+tok+'=s512-rw"><span>image '+f.name+' 图片</span>';
+      opt.onclick=()=>selectOpt(tok);
+      document.getElementById("asset-list").prepend(opt);
+      e.target.value="";
+    };
+    document.getElementById("submit-btn").onclick=()=>{window.clicks++;};
+  </script>`;
+ const {page,projectUrl}=await openFixturePage(t,browser,html);
+ const flow=adapterFor(page);
+ let calls=0;
+ flow.inspectMedia=async()=>++calls===1?[]:[{kind:"image",tileId:"g1",title:"g1"}];
+ flow.downloadMedia=async({destinationDir,fileName})=>({path:join(destinationDir,fileName),bytes:10,sourceUrl:projectUrl});
+ const refs=[
+  {path:join(projectRoot,"package.json"),role:"base",uploadName:"R01.png",sha256:"sha_slot_1"},
+  {path:join(projectRoot,"README.md"),role:"structure",uploadName:"R02.png",sha256:"sha_slot_2"},
+  {path:join(projectRoot,"tsconfig.json"),role:"structure",uploadName:"R03.png",sha256:"sha_slot_3"},
+ ];
+ const out1=await flow.runImageJob({projectUrl,prompt:"3 slots run 1",destinationDir:"downloads",fileName:"o.png",
+  model:"Nano Banana 3",aspect:"1:1",resolution:"2K",thinkingLevel:"high",candidateCount:1,referenceFilePaths:refs});
+ assert.equal(out1.attachedReferences.length,3);
+ assert.equal(await page.evaluate(()=>window.uploads.length),3);
+ // Run 2: clear composer, all 3 slots reuse via async 添加到提示 + delayed chip img hydration with 0 new uploads!
+ await page.evaluate(()=>{document.getElementById("ingredient-bar").innerHTML=""; document.querySelector(".ProseMirror").innerText="";});
+ calls=0;
+ flow.inspectMedia=async()=>++calls===1?[{kind:"image",tileId:"g1",title:"g1"}]:[{kind:"image",tileId:"g1",title:"g1"},{kind:"image",tileId:"g2",title:"g2"}];
+ const out2=await flow.runImageJob({projectUrl,prompt:"3 slots run 2",destinationDir:"downloads",fileName:"o.png",
+  model:"Nano Banana 3",aspect:"1:1",resolution:"2K",thinkingLevel:"high",candidateCount:1,referenceFilePaths:refs});
+ assert.equal(out2.attachedReferences.length,3);
+ assert.deepEqual(out2.attachedReferences.map(r=>r.reused),[true,true,true]);
+ assert.equal(await page.evaluate(()=>window.uploads.length),3);
+});
