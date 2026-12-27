@@ -36,7 +36,7 @@ test("Flow composer ignores captcha, waits for delayed second result and clicks 
 const projectRoot=fileURLToPath(new URL("..",import.meta.url));
 const chromeExecutable=[process.env.ProgramFiles,process.env["ProgramFiles(x86)"]].filter(Boolean).flatMap(p=>["Google/Chrome/Application/chrome.exe","Microsoft/Edge/Application/msedge.exe"].map(n=>join(p,n))).find(existsSync);
 
-function fixtureHtml({models=["Nano Banana 2","Nano Banana 3"],initial={model:"Nano Banana 2",aspect:"16:9",resolution:"1K",thinking:"low",count:"x4"},resetOnUpload=false,confirmAttachment=true}={}){
+function fixtureHtml({models=["Nano Banana 2","Nano Banana 3"],initial={model:"Nano Banana 2",aspect:"16:9",resolution:"1K",thinking:"low",count:"x4"},resetOnUpload=false,confirmAttachment=true,settingsTrace=false}={}){
  const aspects=["1:1","16:9","9:16"];
  const modelButtons=models.map(model=>`<button type="button" data-setting="model" data-value="${model}">${model}</button>`).join("");
  const aspectButtons=aspects.map(aspect=>`<button type="button" data-setting="aspect" data-value="${aspect}">${aspect}</button>`).join("");
@@ -66,9 +66,11 @@ function fixtureHtml({models=["Nano Banana 2","Nano Banana 3"],initial={model:"N
 <script>
 window.clicks=0;
 window.uploads=[];
+if(${JSON.stringify(settingsTrace)})window.settingsTrace=[];
 const state=${stateJson};
 const resetOnUpload=${JSON.stringify(resetOnUpload)};
 const confirmAttachment=${JSON.stringify(confirmAttachment)};
+const traceSettings=${JSON.stringify(settingsTrace)};
 function render(){
  document.getElementById("settings-trigger").textContent=state.model;
  document.getElementById("model-btn").textContent=state.model;
@@ -81,6 +83,7 @@ function render(){
 }
 function togglePanel(){
  const panel=document.getElementById("settings-panel");
+ if(traceSettings)window.settingsTrace.push(panel.style.display==="none"?"open":"close");
  panel.style.display=panel.style.display==="none"?"block":"none";
 }
 function handleUpload(input){
@@ -102,6 +105,7 @@ function handleUpload(input){
 }
 document.querySelectorAll("button[data-setting]").forEach(function(btn){
  btn.addEventListener("click",function(){
+  if(traceSettings)window.settingsTrace.push("apply:"+btn.dataset.setting+"="+btn.dataset.value);
   state[btn.dataset.setting]=btn.dataset.value;
   render();
  });
@@ -131,6 +135,23 @@ function adapterFor(page){
  const flow=new FlowBrowserAdapter({});
  flow.ensurePage=async()=>page;
  return flow;
+}
+
+const preflightSettings={model:"Nano Banana 3",aspect:"1:1",resolution:"2K",thinkingLevel:"high",candidateCount:1};
+const initialX2={model:"Nano Banana 3",aspect:"1:1",resolution:"2K",thinking:"high",count:"x2"};
+
+async function activeFixtureSettings(page){
+ return page.evaluate(()=>Object.fromEntries([...document.querySelectorAll('button[data-setting][aria-pressed="true"]')].map(btn=>[btn.dataset.setting,btn.dataset.value])));
+}
+
+async function assertPreflightZeroCost(result,page){
+ assert.equal(result.submitClicked,false);
+ assert.equal(result.creditsSpent,0);
+ assert.equal(await page.evaluate(()=>window.clicks),0);
+ assert.deepEqual(await page.evaluate(()=>window.uploads),[]);
+ assert.equal(result.adapterVersion,"1.1.0");
+ assert.equal(result.capabilities.preflight,true);
+ assert.equal(new Date(result.checkedAt).toISOString(),result.checkedAt);
 }
 
 function singleNewImage(flow,tileId="new-tile-1"){
@@ -388,6 +409,7 @@ test("adapter, capabilities and MCP image input agree",async()=>{
  const {imageJobSchema}=await import("../dist/src/server.js");
  assert.equal(ADAPTER_VERSION,"1.1.0");
  assert.equal(c.adapterVersion,ADAPTER_VERSION);
+ assert.equal(c.preflight,true);
  assert.equal(new FlowBrowserAdapter({}).capabilities(),c);
  const valid={...basicJob,projectId:"550e8400-e29b-41d4-a716-446655440000",userApprovedCreditSpend:true,
   referenceFilePaths:[{...testRef,role:"style",referenceId:0,sha256:"abc"}],model:"Nano Banana 3",aspect:"1:1",verifySettings:true,strictAttribution:true};
@@ -545,4 +567,321 @@ test("saveDownload losslessly converts Flow JPEG download to PNG when .png fileN
  assert.equal(pngBuf[0],0x89);assert.equal(pngBuf[1],0x50);assert.equal(pngBuf[2],0x4e);assert.equal(pngBuf[3],0x47);
  assert.equal(pngBuf.readUInt32BE(16),32);
  assert.equal(pngBuf.readUInt32BE(20),24);
+});
+
+test("Stage 0 preflight image settings: read-only exact match is clean and spends nothing",async t=>{
+ const browser=await launchTestBrowser(t);
+ const initial={...initialX2,count:"x1"};
+ const {page,projectUrl}=await openFixturePage(t,browser,fixtureHtml({initial}));
+ const flow=adapterFor(page);
+ const before=await activeFixtureSettings(page);
+ const result=await flow.preflightImageSettings({projectUrl,...preflightSettings,apply:false});
+ assert.equal(result.ok,true);
+ assert.equal(result.code,"OK");
+ assert.deepEqual(result.requestedSettings,{mode:"image",...preflightSettings});
+ assert.deepEqual(result.observedSettings,result.requestedSettings);
+ assert.equal(result.draftPresent,false);
+ assert.equal(result.existingAttachments,0);
+ assert.equal(result.settingsVerified,true);
+ assert.equal(result.composerClean,true);
+ assert.equal(result.settingsChanged,false);
+ await assertPreflightZeroCost(result,page);
+ assert.deepEqual(await activeFixtureSettings(page),before);
+ assert.equal(await page.locator("#settings-panel").evaluate(panel=>panel.style.display),"none");
+});
+
+test("Stage 0 preflight image settings: read-only x2 vs x1 reports SETTINGS_MISMATCH and preserves x2",async t=>{
+ const browser=await launchTestBrowser(t);
+ const initial=initialX2;
+ const {page,projectUrl}=await openFixturePage(t,browser,fixtureHtml({initial}));
+ const flow=adapterFor(page);
+ const before=await activeFixtureSettings(page);
+ assert.deepEqual(before,initialX2);
+ const result=await flow.preflightImageSettings({projectUrl,...preflightSettings,apply:false});
+ assert.equal(result.ok,false);
+ assert.equal(result.code,"SETTINGS_MISMATCH");
+ assert.equal(result.settingsVerified,false);
+ assert.equal(result.settingsChanged,false);
+ await assertPreflightZeroCost(result,page);
+ assert.deepEqual(await activeFixtureSettings(page),before);
+ assert.equal(await page.locator('button[data-setting="count"][data-value="x2"]').getAttribute("aria-pressed"),"true");
+ assert.equal(await page.locator('button[data-setting="count"][data-value="x1"]').getAttribute("aria-pressed"),"false");
+});
+
+test("Stage 0 preflight image settings: apply x2 to x1 closes and reopens the panel for read-only verification",async t=>{
+ const browser=await launchTestBrowser(t);
+ const initial=initialX2;
+ const {page,projectUrl}=await openFixturePage(t,browser,fixtureHtml({initial,settingsTrace:true}));
+ const flow=adapterFor(page);
+ const result=await flow.preflightImageSettings({projectUrl,...preflightSettings,apply:true});
+ assert.equal(result.ok,true);
+ assert.equal(result.settingsChanged,true);
+ assert.equal(result.settingsVerified,true);
+ assert.equal(result.composerClean,true);
+ await assertPreflightZeroCost(result,page);
+ assert.deepEqual(await activeFixtureSettings(page),{...initialX2,count:"x1"});
+ assert.equal(await page.locator("#settings-panel").evaluate(panel=>panel.style.display),"none");
+ const trace=await page.evaluate(()=>window.settingsTrace);
+ assert.deepEqual(trace,["open","close","open","apply:count=x1","close","open","close"]);
+ const again=await flow.preflightImageSettings({projectUrl,...preflightSettings,model:" nano   BANANA 3 ",apply:true});
+ assert.equal(again.ok,true);
+ assert.equal(again.settingsChanged,false);
+ assert.deepEqual(await page.evaluate(()=>window.settingsTrace),[...trace,"open","close"]);
+ await assertPreflightZeroCost(again,page);
+});
+
+test("Stage 0 preflight image settings: manual draft blocks apply without changing settings or leaking prompt",async t=>{
+ const browser=await launchTestBrowser(t);
+ const initial={model:"Nano Banana 2",aspect:"16:9",resolution:"1K",thinking:"low",count:"x2"};
+ const {page,projectUrl}=await openFixturePage(t,browser,fixtureHtml({initial}));
+ const flow=adapterFor(page);
+ const draft="PRIVATE_DRAFT_SENTINEL 请保留 https://flow.google.com/private/draft?token=draft-secret-9981";
+ await page.locator("textarea").fill(draft);
+ const before=await activeFixtureSettings(page);
+ const result=await flow.preflightImageSettings({projectUrl,...preflightSettings,apply:true});
+ assert.equal(result.ok,false);
+ assert.equal(result.code,"PROMPT_DRAFT_CONFLICT");
+ assert.equal(result.draftPresent,true);
+ assert.equal(result.composerClean,false);
+ assert.equal(result.settingsChanged,false);
+ await assertPreflightZeroCost(result,page);
+ assert.deepEqual(await activeFixtureSettings(page),before);
+ assert.equal(await page.locator("textarea").inputValue(),draft);
+ const serialized=JSON.stringify(result);
+ for(const secret of ["PRIVATE_DRAFT_SENTINEL","draft-secret-9981","https://flow.google.com/private/draft"])assert.equal(serialized.includes(secret),false);
+});
+
+test("Stage 0 preflight image settings: existing flow-ingredient-chip blocks apply without changing settings or leaking attachment",async t=>{
+ const browser=await launchTestBrowser(t);
+ const {page,projectUrl}=await openFixturePage(t,browser,fixtureHtml());
+ const flow=adapterFor(page);
+ const chipHtml='<flow-ingredient-chip class="reference-ingredient-chip"><button type="button" aria-label="素材" aria-busy="false"><img alt="素材图片" class="chip-image" src="https://flow.google.com/asb/secret-chip-token=s512-rw"></button><span>private-attachment-name.png</span></flow-ingredient-chip>';
+ await page.locator("#chips").evaluate((el,html)=>{el.innerHTML=html;},chipHtml);
+ const beforeChip=await page.locator("#chips").evaluate(el=>el.innerHTML);
+ const before=await activeFixtureSettings(page);
+ const result=await flow.preflightImageSettings({projectUrl,...preflightSettings,apply:true});
+ assert.equal(result.ok,false);
+ assert.equal(result.code,"EXISTING_ATTACHMENTS");
+ assert.equal(result.existingAttachments,1);
+ assert.equal(result.composerClean,false);
+ assert.equal(result.settingsChanged,false);
+ await assertPreflightZeroCost(result,page);
+ assert.deepEqual(await activeFixtureSettings(page),before);
+ assert.equal(await page.locator("#chips flow-ingredient-chip").count(),1);
+ assert.equal(await page.locator("#chips").evaluate(el=>el.innerHTML),beforeChip);
+ assert.deepEqual(await page.evaluate(()=>window.uploads),[]);
+ const serialized=JSON.stringify(result);
+ for(const secret of ["private-attachment-name.png","secret-chip-token","/asb/"])assert.equal(serialized.includes(secret),false);
+});
+
+test("Stage 0 preflight image settings: login link and accounts.google.com require login without spending",async t=>{
+ const browser=await launchTestBrowser(t);
+ const assertLoginRequired=async(page,projectUrl,label)=>{
+  const flow=adapterFor(page);
+  const before=await activeFixtureSettings(page);
+  const result=await flow.preflightImageSettings({projectUrl,...preflightSettings,apply:true});
+  assert.equal(result.ok,false,label);
+  assert.equal(result.code,"LOGIN_REQUIRED",label);
+  assert.equal(result.authenticated,false,label);
+  assert.equal(result.projectReachable,false);
+  assert.equal(result.settingsVerified,false);
+  for(const key of ["composerClean","draftPresent","existingAttachments"])assert.equal(result[key],null);
+  await assertPreflightZeroCost(result,page);
+  assert.deepEqual(await activeFixtureSettings(page),before,label);
+ };
+ const loginLinkHtml=fixtureHtml().replace("</body>",'<a href="https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fflow.google.com%2Fproject%2Ftest">登录</a></body>');
+ const linkCase=await openFixturePage(t,browser,loginLinkHtml);
+ await assertLoginRequired(linkCase.page,linkCase.projectUrl,"login link");
+
+ const projectUrl="https://flow.google.com/project/test";
+ const loginUrl="https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fflow.google.com%2Fproject%2Ftest";
+ const page=await browser.newPage();
+ t.after(()=>page.close().catch(()=>undefined));
+ await page.route("**/*",route=>route.fulfill({contentType:"text/html; charset=utf-8",body:fixtureHtml()}));
+ const goto=page.goto.bind(page);
+ page.goto=async (url,options)=>goto(url===projectUrl?loginUrl:url,options);
+ await page.goto(projectUrl);
+ page.waitForTimeout=async()=>{};
+ assert.equal(new URL(page.url()).hostname,"accounts.google.com");
+ await assertLoginRequired(page,projectUrl,"accounts.google.com");
+});
+
+test("Stage 0 preflight reports the persisted count when closing settings undoes the change",async t=>{
+ const browser=await launchTestBrowser(t);
+ const {page,projectUrl}=await openFixturePage(t,browser,fixtureHtml({initial:initialX2}));
+ await page.evaluate(()=>document.querySelector("#settings-trigger").addEventListener("click",()=>{
+  if(document.querySelector("#settings-panel").style.display==="none"){state.count="x2";render();}
+ }));
+ const result=await adapterFor(page).preflightImageSettings({projectUrl,...preflightSettings,apply:true});
+ assert.equal(result.code,"SETTINGS_MISMATCH");
+ assert.equal(result.observedSettings.candidateCount,2);
+ assert.equal(result.settingsChanged,false);
+ assert.equal(result.settingsVerified,false);
+ await assertPreflightZeroCost(result,page);
+});
+
+test("Stage 0 preflight rejects unsafe triggers, ambiguous prompts and wrong projects",async t=>{
+ const browser=await launchTestBrowser(t);
+ const {page,projectUrl}=await openFixturePage(t,browser,fixtureHtml());
+ const flow=adapterFor(page);
+ const check=async code=>{
+  const result=await flow.preflightImageSettings({projectUrl,...preflightSettings,apply:true});
+  assert.equal(result.ok,false);
+  assert.equal(result.code,code);
+  assert.equal(result.settingsChanged,false);
+  await assertPreflightZeroCost(result,page);
+ };
+ await page.evaluate(()=>{
+  document.querySelector("#settings-trigger").remove();
+  document.querySelector("form button:last-child").textContent="Generate with Nano Banana 3";
+ });
+ await check("SETTINGS_UNVERIFIED");
+ await page.evaluate(()=>document.querySelector("textarea").insertAdjacentHTML("afterend",'<textarea placeholder="Prompt"></textarea>'));
+ await check("COMPOSER_UNAVAILABLE");
+ await page.evaluate(()=>history.replaceState(null,"","/project/other"));
+ page.goto=async()=>null;
+ await check("PROJECT_UNREACHABLE");
+});
+
+test("Stage 0 preflight shares the image job lock and releases it after navigation aborts",async()=>{
+ const projectUrl="https://flow.google.com/project/test";
+ const controller=new AbortController();
+ const input={projectUrl,...preflightSettings,signal:controller.signal};
+ const page={url:()=>"about:blank",goto:async(url,{signal})=>{
+  assert.equal(url,projectUrl);
+  assert.equal(signal,controller.signal);
+  controller.abort();
+  signal.throwIfAborted();
+ }};
+ const flow=adapterFor(page);
+ const pending=flow.preflightImageSettings(input);
+ const busy=flow.runImageJob({});
+ await assert.rejects(busy,{code:"FLOW_BUSY"});
+ await assert.rejects(pending,{name:"AbortError"});
+ await assert.rejects(flow.preflightImageSettings(input),{name:"AbortError"});
+ flow.ensurePage=async()=>{throw Error("stop before navigation");};
+ const job=flow.runImageJob({projectUrl,prompt:""});
+ const blocked=flow.preflightImageSettings(input);
+ await assert.rejects(job,/stop before navigation/);
+ await assert.rejects(blocked,{code:"FLOW_BUSY"});
+});
+
+test("downloadMedia scopes 2K menu selection to cdk-overlay-pane and ignores prompt text containing 2K/原图 behind backdrop",async t=>{
+ const browser=await launchTestBrowser(t);
+ const html=`<!doctype html><meta charset="utf-8"><style>
+  .backdrop{position:fixed;inset:0;z-index:10;background:rgba(0,0,0,0.1)}
+  .cdk-overlay-pane{position:fixed;top:60px;left:60px;z-index:20;background:#fff;padding:8px}
+  .hidden{display:none}
+ </style>
+ <span class="text-part">美术专职创作约束：保留原始输出 2K 原图 square PNG</span>
+ <button type="button" id="dl">下载</button>
+ <div id="bd" class="backdrop hidden"></div>
+ <div id="menu" class="cdk-overlay-pane hidden" role="menu">
+  <button type="button" role="menuitem" id="opt-1k">1K</button>
+  <button type="button" role="menuitem" id="opt-2k">2K 原始尺寸</button>
+ </div>
+ <script>
+  document.getElementById("dl").onclick=()=>{
+   document.getElementById("bd").classList.remove("hidden");
+   document.getElementById("menu").classList.remove("hidden");
+  };
+  document.getElementById("opt-2k").onclick=()=>{
+   const a=document.createElement("a");
+   a.download="flow-2k.png";
+   a.href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+   document.body.appendChild(a);a.click();a.remove();
+  };
+ </script>`;
+ const {page,projectUrl}=await openFixturePage(t,browser,html);
+ const flow=adapterFor(page);
+ flow.findMedia=async()=>({kind:"image",tileId:"t1",title:"t1",href:projectUrl+"/edit/t1"});
+ const outDir=await mkdtemp(join(tmpdir(),"flow-dl-menu-"));
+ t.after(()=>rm(outDir,{recursive:true,force:true}));
+ const saved=await flow.downloadMedia({projectUrl,mediaId:"t1",destinationDir:outDir,fileName:"ok.png"});
+ const buf=await readFile(saved.path);
+ assert.equal(buf[0],0x89);assert.equal(buf[1],0x50);
+});
+
+test("content-addressed sha256 ref avoids prior library name collision and reuses verified media identity on subsequent jobs",async t=>{
+ const browser=await launchTestBrowser(t);
+ const html=`<!doctype html><meta charset="utf-8"><style>.hidden{display:none}</style>
+  <div class="prompt-box-body">
+    <div id="ingredient-bar"></div>
+    <div role="textbox" contenteditable="true" aria-label="您希望创作什么？" class="ProseMirror"></div>
+    <button type="button" id="add-asset" aria-label="在提示框中添加素材">add</button>
+    <button type="button" id="settings-trigger" class="settings-trigger-button" aria-label="设置触发器">🍌 Nano Banana 3 crop_square x1</button>
+    <button type="button" id="submit-btn" aria-label="开始生成">arrow_forward</button>
+  </div>
+  <div id="settings-pane" class="cdk-overlay-pane hidden">
+    <button type="button" role="radio" aria-checked="true">image 图片</button>
+    <button type="button" aria-haspopup="menu" aria-label="宽高比：1:1">1:1 arrow_drop_down</button>
+    <button type="button" aria-haspopup="menu" aria-label="选择模型系列">🍌 Nano Banana 3 arrow_drop_down</button>
+    <button type="button" role="radio" aria-checked="true">2K</button>
+    <button type="button" role="radio" aria-checked="true">高</button>
+    <button type="button" role="radio" aria-checked="true">x1</button>
+  </div>
+  <div id="asset-pane" class="cdk-overlay-pane hidden">
+    <button type="button" id="upload-btn">upload 上传媒体</button>
+    <input type="file" id="file-in" style="display:none">
+    <div id="asset-list">
+      <button type="button" role="option" class="asset-item">image R01_BASE_UPLOAD_bef81c52b8e3.png 图片</button>
+    </div>
+  </div>
+  <script>
+    window.clicks=0; window.uploads=[]; window.tokens={};
+    const sp=document.getElementById("settings-pane");
+    const ap=document.getElementById("asset-pane");
+    document.getElementById("settings-trigger").onclick=()=>sp.classList.toggle("hidden");
+    document.getElementById("add-asset").onclick=()=>ap.classList.remove("hidden");
+    document.getElementById("upload-btn").onclick=()=>document.getElementById("file-in").click();
+    function bindOpt(opt, fname, tok){
+      opt.onclick=()=>{
+        ap.classList.add("hidden");
+        const chip=document.createElement("flow-ingredient-chip");
+        chip.className="reference-ingredient-chip";
+        chip.innerHTML='<button aria-label="素材" aria-busy="false"><img alt="素材图片" class="chip-image" src="https://flow.google.com/asb/'+tok+'=s512-rw"></button>';
+        document.getElementById("ingredient-bar").appendChild(chip);
+      };
+    }
+    document.getElementById("file-in").onchange=e=>{
+      const f=e.target.files[0]; if(!f)return;
+      window.uploads.push(f.name);
+      const tok="tok_"+window.uploads.length;
+      window.tokens[f.name]=tok;
+      const opt=document.createElement("button");
+      opt.type="button"; opt.setAttribute("role","option"); opt.className="asset-item";
+      opt.textContent="image "+f.name+" 图片";
+      bindOpt(opt, f.name, tok);
+      document.getElementById("asset-list").prepend(opt);
+      e.target.value="";
+    };
+    document.getElementById("submit-btn").onclick=()=>{window.clicks++;};
+  </script>`;
+ const {page,projectUrl}=await openFixturePage(t,browser,html);
+ const flow=adapterFor(page);
+ let runIdx=0;
+ flow.inspectMedia=async()=>runIdx%2===0?[]:[{kind:"image",tileId:"gen-"+runIdx,title:"gen-"+runIdx}];
+ flow.downloadMedia=async({destinationDir,fileName})=>{
+  const p=join(destinationDir,fileName);
+  return {path:p,bytes:10,sourceUrl:projectUrl};
+ };
+ const ref={path:join(projectRoot,"package.json"),role:"base",uploadName:"R01_BASE_UPLOAD_bef81c52b8e3.png",sha256:"bef81c52b8e3bdfc0e8b54b11665e3b09a93bda8fb52e1f67a29b7acada184a7"};
+ const baseReq={projectUrl,destinationDir:"downloads",fileName:"out.png",model:"Nano Banana 3",aspect:"1:1",resolution:"2K",thinkingLevel:"high",candidateCount:1,referenceFilePaths:[ref]};
+ // Run 1: logical name collides with existing unverified library item -> auto-stages under unique name and records verified identity
+ runIdx=0;
+ flow.inspectMedia=async()=>++runIdx===1?[]:[{kind:"image",tileId:"gen-1",title:"gen-1"}];
+ const r1=await flow.runImageJob({...baseReq,prompt:"part 1"});
+ assert.equal(r1.attachedReferences[0].uploadName,ref.uploadName);
+ assert.ok(r1.attachedReferences[0].stagedUploadName && r1.attachedReferences[0].stagedUploadName!==ref.uploadName);
+ assert.equal(r1.attachedReferences[0].reused,undefined);
+ assert.equal(await page.evaluate(()=>window.uploads.length),1);
+ // Clear composer for Run 2 (keeping Flow library intact!) -> Run 2 must REUSE recorded asset with 0 new uploads!
+ await page.evaluate(()=>{document.getElementById("ingredient-bar").innerHTML=""; document.querySelector(".ProseMirror").innerText="";});
+ runIdx=0;
+ flow.inspectMedia=async()=>++runIdx===1?[{kind:"image",tileId:"gen-1",title:"gen-1"}]:[{kind:"image",tileId:"gen-1",title:"gen-1"},{kind:"image",tileId:"gen-2",title:"gen-2"}];
+ const r2=await flow.runImageJob({...baseReq,prompt:"part 2"});
+ assert.equal(r2.attachedReferences[0].uploadName,ref.uploadName);
+ assert.equal(r2.attachedReferences[0].stagedUploadName,r1.attachedReferences[0].stagedUploadName);
+ assert.equal(r2.attachedReferences[0].reused,true);
+ assert.equal(await page.evaluate(()=>window.uploads.length),1);
 });

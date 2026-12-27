@@ -20,6 +20,7 @@ export const ADAPTER_CAPABILITIES = Object.freeze({
     resolutions: Object.freeze(["1K", "2K"] as const),
     candidateCounts: Object.freeze([1, 2, 3, 4] as const),
     mediaEdit: false,
+    preflight: true,
 });
 
 export type ThinkingLevel = typeof ADAPTER_CAPABILITIES.thinkingLevels[number];
@@ -65,6 +66,20 @@ const parseThinkingLevel = (raw: string): ThinkingLevel | null => {
     }
     return null;
 };
+
+export type ImagePreflightInput = {
+    projectUrl: string;
+    model: string;
+    aspect: string;
+    resolution: FlowResolution;
+    thinkingLevel: ThinkingLevel;
+    candidateCount: typeof ADAPTER_CAPABILITIES.candidateCounts[number];
+    apply?: boolean;
+    signal?: AbortSignal;
+};
+
+type PreflightCode = "OK" | "LOGIN_REQUIRED" | "PROJECT_UNREACHABLE" | "COMPOSER_UNAVAILABLE"
+  | "PROMPT_DRAFT_CONFLICT" | "EXISTING_ATTACHMENTS" | "SETTINGS_MISMATCH" | "SETTINGS_UNVERIFIED";
 
 export type ImageInput = {
     projectUrl: string;
@@ -154,10 +169,35 @@ async function settingControls(scope: Locator) {
   });
 }
 
-function sameSetting(a: unknown, b: unknown) {
-  return typeof a === "string" && typeof b === "string"
-    ? normalizeModelName(a).toLowerCase() === normalizeModelName(b).toLowerCase()
-    : a === b;
+function sameSetting(key: Setting, a: unknown, b: unknown) {
+  if (typeof a === "string" && typeof b === "string") {
+    if (key === "model") return normalizeModelName(a).toLowerCase() === normalizeModelName(b).toLowerCase();
+    if (key === "aspect") return a.trim() === b.trim();
+  }
+  return a === b;
+}
+
+export function imageSettingsMatch(requested: FlowSettingsSnapshot, observed: FlowSettingsSnapshot) {
+  return requested.mode === "image" && observed.mode === "image" &&
+    settingKeys.every(key => requested[key] != null && sameSetting(key, requested[key], observed[key]));
+}
+
+// Settings can be identified by a model name, which can also occur on a generation button.
+async function clickSetting(control: Locator, timeout = 3000) {
+  const element = await control.elementHandle({ timeout });
+  try {
+    const unsafe = await element.evaluate(el => {
+      const button = el.closest("button, input, [role=button]") ?? el;
+      if (button.matches("[type=submit i], [type=image i], [formaction]") ||
+          (button instanceof HTMLButtonElement && button.form && button.type === "submit")) return true;
+      return [button.getAttribute("aria-label"), button.getAttribute("title"), button.textContent]
+        .some(label => /\b(?:generate|create|submit|send|arrow_forward)\b|生成(?!设置)|创建|提交|发送/i.test(label ?? ""));
+    });
+    if (unsafe) throw mismatch("Unsafe settings control.");
+    await element.click({ timeout });
+  } finally {
+    await element.dispose();
+  }
 }
 
 function sameProject(page: Page, projectUrl: string) {
@@ -177,6 +217,32 @@ function normalizePromptText(text: string) {
 
 type AttachedCard = { labels: string[]; opaqueSrc: string | null; busy: boolean };
 type BoundChip = { name: string; opaqueSrc?: string };
+type CachedUploadedRef = { stagedName: string; opaqueSrc?: string; updatedAt: string };
+
+function canonicalProjectKey(projectUrl: string) {
+  const u = new URL(projectUrl);
+  return u.origin + u.pathname.replace(/\/$/, "");
+}
+
+async function loadRefCache(cachePath: string | null): Promise<Record<string, CachedUploadedRef>> {
+  if (!cachePath) return {};
+  try {
+    const raw = JSON.parse(await readFile(cachePath, "utf8"));
+    return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  } catch {
+    return {};
+  }
+}
+
+async function saveRefCache(cachePath: string | null, data: Record<string, CachedUploadedRef>): Promise<void> {
+  if (!cachePath) return;
+  try {
+    await mkdir(path.dirname(cachePath), { recursive: true });
+    await writeFile(cachePath, JSON.stringify(data, null, 2), "utf8");
+  } catch {
+    // Cache persistence is best-effort; upload verification remains authoritative.
+  }
+}
 
 async function attachedCards(page: Page, box: Locator): Promise<AttachedCard[]> {
   const form = box.locator("xpath=ancestor::*[self::form or @data-flow-composer][1]");
@@ -219,16 +285,81 @@ async function checkCards(page: Page, box: Locator, expected: BoundChip[], allow
   throw unverified("Missing attachment in the composer.");
 }
 
-async function attachReference(page: Page, box: Locator, uploadPath: string, name: string, boundSoFar: BoundChip[], signal?: AbortSignal): Promise<BoundChip> {
+async function attachReference(
+  page: Page,
+  box: Locator,
+  sourcePath: string,
+  tempDir: string,
+  logicalName: string,
+  sha256: string | undefined,
+  priorRecord: CachedUploadedRef | undefined,
+  boundSoFar: BoundChip[],
+  signal?: AbortSignal
+): Promise<{ chip: BoundChip; stagedName: string; reused: boolean }> {
   const add = page.getByRole("button", { name: /在提示框中添加素材|添加素材|add.*asset/i });
   if (await add.count()) {
     await add.click();
     await page.waitForTimeout(250);
   }
-  const exactCandidates = page.getByText(name, { exact: true }).filter({ visible: true });
-  const optionCandidates = page.locator(".cdk-overlay-pane button[role=option], .cdk-overlay-pane .asset-item").filter({ hasText: name }).filter({ visible: true });
-  if (await exactCandidates.count() || await optionCandidates.count() || await page.getByAltText(name, { exact: true }).count() ||
-      await page.getByTitle(name, { exact: true }).count()) throw unverified("An asset with this name already exists: " + name);
+  const exactFor = (n: string) => page.getByText(n, { exact: true }).filter({ visible: true });
+  const optionFor = (n: string) => page.locator(".cdk-overlay-pane button[role=option], .cdk-overlay-pane .asset-item").filter({ hasText: n }).filter({ visible: true });
+  const nameExists = async (n: string) => Boolean(
+    await exactFor(n).count() || await optionFor(n).count() ||
+    await page.getByAltText(n, { exact: true }).count() || await page.getByTitle(n, { exact: true }).count()
+  );
+
+  // Path 1: Verified reuse by (projectUrl + sha256) when we previously uploaded this exact file & recorded its Flow media identity.
+  if (sha256 && priorRecord?.stagedName) {
+    const reuseOpts = optionFor(priorRecord.stagedName);
+    const reuseExact = exactFor(priorRecord.stagedName);
+    const target = (await reuseOpts.count() === 1) ? reuseOpts.first()
+      : (await reuseOpts.count() === 0 && await reuseExact.count() === 1) ? reuseExact.first() : null;
+    if (target) {
+      const txt = await target.innerText().catch(() => "");
+      if (!/正在上传|uploading/i.test(txt)) {
+        await target.click();
+        const confirm = page.getByRole("button", { name: /添加到提示|add to prompt/i });
+        if (await confirm.count() === 1 && await confirm.isEnabled()) await confirm.click();
+        const reuseDeadline = Date.now() + 12000;
+        while (Date.now() < reuseDeadline) {
+          signal?.throwIfAborted();
+          await page.waitForTimeout(300);
+          const cards = await attachedCards(page, box);
+          if (cards.length > boundSoFar.length + 1) throw unverified("Unexpected attachment or filename in the composer.");
+          if (cards.length === boundSoFar.length + 1) {
+            const newest = cards[cards.length - 1];
+            if (newest.busy) continue;
+            const matched = priorRecord.opaqueSrc
+              ? newest.opaqueSrc === priorRecord.opaqueSrc && !boundSoFar.some(b => b.opaqueSrc === newest.opaqueSrc)
+              : newest.labels.includes(priorRecord.stagedName);
+            if (matched) {
+              return {
+                chip: { name: priorRecord.stagedName, ...(newest.opaqueSrc ? { opaqueSrc: newest.opaqueSrc } : {}) },
+                stagedName: priorRecord.stagedName,
+                reused: true,
+              };
+            }
+            throw unverified("Reused reference did not match recorded Flow media identity for " + logicalName);
+          }
+        }
+      }
+    }
+  }
+
+  // Path 2: Fresh upload. If a content-addressed (sha256) logical filename already exists in Flow's library from an earlier job,
+  // stage under a collision-free unique filename so it never collides with prior uploads while preserving strict anti-spoof when sha256 is absent.
+  let stagedName = logicalName;
+  if (await nameExists(stagedName)) {
+    if (!sha256) throw unverified("An asset with this name already exists: " + logicalName);
+    const parsed = path.parse(logicalName);
+    stagedName = `${parsed.name}_${randomUUID().slice(0, 8)}${parsed.ext}`;
+    if (await nameExists(stagedName)) throw unverified("An asset with this name already exists: " + stagedName);
+  }
+  const uploadPath = path.join(tempDir, stagedName);
+  await copyFile(sourcePath, uploadPath);
+
+  const exactCandidates = exactFor(stagedName);
+  const optionCandidates = optionFor(stagedName);
   const label = /上传媒体|上传图片|upload\s*上传|upload\s*media|upload\s*image|^upload$/i;
   const upload = page.getByRole("button", { name: label }).or(page.getByRole("menuitem", { name: label }));
   await upload.waitFor({ state: "visible", timeout: 10000 });
@@ -250,9 +381,9 @@ async function attachReference(page: Page, box: Locator, uploadPath: string, nam
     if (cards.length === boundSoFar.length + 1) {
       const newest = cards[cards.length - 1];
       if (!newest.busy) {
-        if (newest.labels.includes(name)) return { name };
+        if (newest.labels.includes(stagedName)) return { chip: { name: stagedName }, stagedName, reused: false };
         if (selected && newest.opaqueSrc && !boundSoFar.some(b => b.opaqueSrc === newest.opaqueSrc)) {
-          return { name, opaqueSrc: newest.opaqueSrc };
+          return { chip: { name: stagedName, opaqueSrc: newest.opaqueSrc }, stagedName, reused: false };
         }
         throw unverified("Unexpected attachment or filename in the composer.");
       }
@@ -260,7 +391,7 @@ async function attachReference(page: Page, box: Locator, uploadPath: string, nam
     }
     if (!selected) {
       const optCount = await optionCandidates.count();
-      if (optCount > 1) throw unverified("Multiple assets match " + name);
+      if (optCount > 1) throw unverified("Multiple assets match " + stagedName);
       if (optCount === 1) {
         const optText = await optionCandidates.first().innerText().catch(() => "");
         if (!/正在上传|uploading/i.test(optText)) {
@@ -268,7 +399,7 @@ async function attachReference(page: Page, box: Locator, uploadPath: string, nam
           selected = true;
         }
       } else if (await exactCandidates.count()) {
-        if (await exactCandidates.count() !== 1) throw unverified("Multiple assets match " + name);
+        if (await exactCandidates.count() !== 1) throw unverified("Multiple assets match " + stagedName);
         const candText = await exactCandidates.first().innerText().catch(() => "");
         if (!/正在上传|uploading/i.test(candText)) {
           await exactCandidates.first().click();
@@ -284,7 +415,7 @@ async function attachReference(page: Page, box: Locator, uploadPath: string, nam
       }
     }
   }
-  throw unverified("No matching attachment for " + name);
+  throw unverified("No matching attachment for " + stagedName);
 }
 
 const CREDIT_ACTION = /^(generate|create|生成|制作|产生)(\s|$)/i;
@@ -569,11 +700,17 @@ export class FlowBrowserAdapter {
         let download: Download | undefined;
         if (openedDetail && await downloadControl.isVisible().catch(() => false)) {
             download = await Promise.all([
-                page.waitForEvent("download", { timeout: 10_000 }).catch(() => undefined),
+                page.waitForEvent("download", { timeout: 5_000 }).catch(() => undefined),
                 downloadControl.click(),
             ]).then(([value]) => value);
             if (!download) {
-                const menuItem = page.getByText(/2K|Original|Original size|原始|原图|1080p|720p/i).first();
+                const menuControls = page.locator(
+                    ".cdk-overlay-pane:visible [role='menuitem'], [role='menu']:visible [role='menuitem'], [role='listbox']:visible [role='option'], .cdk-overlay-pane:visible button, [role='menu']:visible button"
+                );
+                await menuControls.first().waitFor({ state: "visible", timeout: 3_000 }).catch(() => undefined);
+                const preferred2k = menuControls.filter({ hasText: /\b2K\b/i }).first();
+                const fallbackRes = menuControls.filter({ hasText: /Original|Original size|原始|原图|1080p|720p/i }).first();
+                const menuItem = (await preferred2k.count()) ? preferred2k : fallbackRes;
                 if (await menuItem.isVisible().catch(() => false)) {
                     download = await Promise.all([
                         page.waitForEvent("download", { timeout: 30_000 }).catch(() => undefined),
@@ -635,7 +772,7 @@ export class FlowBrowserAdapter {
       if (values.size > 1) throw mismatch("Conflicting selections for " + key);
       let value = selected[0]?.value[key] ?? null;
       if (!choices.length) {
-        if (key === "model") value = summary.match(/Nano\s*Banana(?:\s+(?:Pro|\d+(?:\.\d+)?))?|Imagen\s*\d+(?:\.\d+)?/i)?.[0] ?? null;
+        if (key === "model") value = normalizeModelName(summary).match(/Nano\s*Banana(?:\s+(?:Pro|\d+(?:\.\d+)?))?|Imagen\s*\d+(?:\.\d+)?/i)?.[0] ?? null;
         if (key === "aspect") value = summary.match(/\b\d+:\d+\b/)?.[0] ?? null;
         if (key === "resolution") value = summary.match(/\b[12]K\b/i)?.[0].toUpperCase() ?? null;
         if (key === "candidateCount") value = Number(summary.match(/[x×]\s*([1-4])\b/i)?.[1]) || null;
@@ -661,7 +798,7 @@ export class FlowBrowserAdapter {
     if (await trigger.count() !== 1) throw mismatch("Expected one settings trigger.");
     let panel = await this.settingsPanel(page);
     if (!await panel.count()) {
-      await trigger.click({ timeout: 3000 });
+      await clickSetting(trigger);
       await page.locator("[data-flow-settings-panel]:visible, .cdk-overlay-pane:visible, [role=dialog]:visible, [role=menu]:visible")
         .first().waitFor({ timeout: 3000 }).catch(() => { throw mismatch("Settings panel did not open."); });
       panel = await this.settingsPanel(page);
@@ -673,18 +810,18 @@ export class FlowBrowserAdapter {
           const target = requested[key];
           if (target == null) continue;
           const current = await this.readSettingsPanel(panel, trigger);
-          if (sameSetting(current[key], target)) continue;
+          if (sameSetting(key, current[key], target)) continue;
           const options = (await settingControls(panel)).filter(c => c.value[key] != null);
-          let matches = options.filter(c => sameSetting(c.value[key], target));
+          let matches = options.filter(c => sameSetting(key, c.value[key], target));
           if (!matches.length && options.length === 1 && options[0].dropdown &&
               options[0].selected === null && (key === "model" || key === "aspect")) {
-            await options[0].locator.click({ timeout: 3000 });
+            await clickSetting(options[0].locator);
             await page.waitForTimeout(250);
             const menus = page.locator("[role=listbox]:visible, [role=menu]:visible, .cdk-overlay-pane:visible, [data-flow-settings-panel]:visible, [role=dialog]:visible");
-            matches = (await settingControls(menus)).filter(c => sameSetting(c.value[key], target));
+            matches = (await settingControls(menus)).filter(c => sameSetting(key, c.value[key], target));
           }
           if (matches.length !== 1) throw mismatch("Expected one available option for " + key + "=" + target);
-          await matches[0].locator.click({ timeout: 3000 });
+          await clickSetting(matches[0].locator);
           await page.waitForTimeout(200);
         }
       }
@@ -695,7 +832,7 @@ export class FlowBrowserAdapter {
       throw mismatch("Could not verify settings controls.");
     } finally {
       if (await panel.count() === 1) {
-        await trigger.click({ timeout: 2000 }).catch(() => undefined);
+        await clickSetting(trigger, 2000).catch(() => undefined);
         if (await panel.count() === 1) {
           await panel.waitFor({ state: "hidden", timeout: 1000 }).catch(async () => {
             await page.keyboard.press("Escape").catch(() => undefined);
@@ -710,14 +847,10 @@ export class FlowBrowserAdapter {
     if (requested.mode && observed.mode !== requested.mode) {
       throw Object.assign(new Error(`SETTINGS_MISMATCH: expected mode=${requested.mode}, observed=${observed.mode ?? "unknown"}.`), { code: "SETTINGS_MISMATCH", requested, observed });
     }
-    if (requested.model) {
-      const want = normalizeModelName(requested.model).toLowerCase();
-      const got = observed.model ? normalizeModelName(observed.model).toLowerCase() : "";
-      if (got !== want) {
-        throw Object.assign(new Error(`SETTINGS_MISMATCH: expected model="${requested.model}", observed="${observed.model ?? "unknown"}". Refusing silent fallback.`), { code: "SETTINGS_MISMATCH", requested, observed });
-      }
+    if (requested.model && !sameSetting("model", requested.model, observed.model)) {
+      throw Object.assign(new Error(`SETTINGS_MISMATCH: expected model="${requested.model}", observed="${observed.model ?? "unknown"}". Refusing silent fallback.`), { code: "SETTINGS_MISMATCH", requested, observed });
     }
-    if (requested.aspect && observed.aspect?.trim() !== requested.aspect.trim()) {
+    if (requested.aspect && !sameSetting("aspect", requested.aspect, observed.aspect)) {
       throw Object.assign(new Error(`SETTINGS_MISMATCH: expected aspect=${requested.aspect}, observed=${observed.aspect ?? "unknown"}.`), { code: "SETTINGS_MISMATCH", requested, observed });
     }
     if (requested.resolution && observed.resolution !== requested.resolution) {
@@ -732,12 +865,131 @@ export class FlowBrowserAdapter {
   }
 
   private imageJobRunning = false;
+  private refCacheMem: Record<string, CachedUploadedRef> = {};
 
-  async runImageJob(input: ImageInput) {
+  private refCachePath() {
+    return this.config?.profileDir ? path.join(path.dirname(this.config.profileDir), "uploaded-refs-v1.json") : null;
+  }
+
+  private beginImageOperation() {
     if (this.imageJobRunning) {
-      throw Object.assign(new Error("A Flow image job is already running."), { code: "IMAGE_JOB_BUSY", state: "not_submitted" });
+      throw Object.assign(new Error("A Flow image operation is already running."), { code: "FLOW_BUSY", state: "not_submitted" });
     }
     this.imageJobRunning = true;
+  }
+
+  async preflightImageSettings(input: ImagePreflightInput) {
+    this.beginImageOperation();
+    try {
+      this.validateFlowProjectUrl(input.projectUrl);
+      input.signal?.throwIfAborted();
+      const requestedSettings = {
+        mode: "image" as const, model: input.model, aspect: input.aspect,
+        resolution: input.resolution, thinkingLevel: input.thinkingLevel, candidateCount: input.candidateCount,
+      };
+      let authenticated = false;
+      let projectReachable = false;
+      let composerClean: boolean | null = null;
+      let draftPresent: boolean | null = null;
+      let existingAttachments: number | null = null;
+      let observedSettings: FlowSettingsSnapshot = {};
+      let settingsChanged = false;
+      const result = (code: PreflightCode) => {
+        input.signal?.throwIfAborted();
+        const settingsVerified = imageSettingsMatch(requestedSettings, observedSettings);
+        return {
+          ok: authenticated && projectReachable && composerClean === true && settingsVerified,
+          code, authenticated, projectReachable,
+          adapterVersion: ADAPTER_VERSION, capabilities: ADAPTER_CAPABILITIES,
+          requestedSettings, observedSettings, settingsVerified,
+          composerClean, draftPresent, existingAttachments,
+          applyRequested: Boolean(input.apply), settingsChanged, checkedAt: new Date().toISOString(),
+          submitClicked: false as const, creditsSpent: 0 as const,
+        };
+      };
+
+      const page = await this.ensurePage();
+      input.signal?.throwIfAborted();
+      let navigationFailed = false;
+      if (!sameProject(page, input.projectUrl)) {
+        try {
+          const response = await page.goto(input.projectUrl, {
+            waitUntil: "domcontentloaded", timeout: 45000, signal: input.signal,
+          });
+          navigationFailed = !!response && !response.ok();
+        } catch {
+          input.signal?.throwIfAborted();
+          navigationFailed = true;
+        }
+      }
+      input.signal?.throwIfAborted();
+      authenticated = (await this.detectAuthentication()) !== "login_required";
+      if (!authenticated) return result("LOGIN_REQUIRED");
+      projectReachable = !navigationFailed && sameProject(page, input.projectUrl);
+      if (!projectReachable) return result("PROJECT_UNREACHABLE");
+
+      const inspectComposer = async () => {
+        try {
+          const box = await promptControl(page);
+          draftPresent = Boolean((await promptValue(box)).trim());
+          existingAttachments = (await attachedCards(page, box)).length;
+          composerClean = !draftPresent && existingAttachments === 0;
+          return composerClean;
+        } catch {
+          composerClean = null;
+          draftPresent = null;
+          existingAttachments = null;
+          return null;
+        }
+      };
+      const conflict = () => result(draftPresent ? "PROMPT_DRAFT_CONFLICT" : "EXISTING_ATTACHMENTS");
+      input.signal?.throwIfAborted();
+      const clean = await inspectComposer();
+      if (clean === null) return result("COMPOSER_UNAVAILABLE");
+      input.signal?.throwIfAborted();
+      const before = await this.verifyImageSettings(page, requestedSettings, false).catch(() => null);
+      if (before) observedSettings = before;
+      if (!clean) return conflict();
+      if (!before) return result("SETTINGS_UNVERIFIED");
+
+      if (input.apply === true && !imageSettingsMatch(requestedSettings, before)) {
+        // A draft or attachment may have appeared while the settings panel was open.
+        input.signal?.throwIfAborted();
+        const stillClean = await inspectComposer();
+        if (stillClean === null) return result("COMPOSER_UNAVAILABLE");
+        if (!stillClean) return conflict();
+        input.signal?.throwIfAborted();
+        if (!sameProject(page, input.projectUrl)) {
+          projectReachable = false;
+          return result("PROJECT_UNREACHABLE");
+        }
+        // Even a failed apply can change some fields. Only the reopened panel proves persistence.
+        try {
+          await this.verifyImageSettings(page, requestedSettings, true);
+        } catch {
+          // A panel that failed to close cannot provide an independent second read.
+          const closed = await this.settingsPanel(page).then(panel => panel.count()).then(n => n === 0).catch(() => false);
+          if (!closed) {
+            observedSettings = {};
+            return result("SETTINGS_UNVERIFIED");
+          }
+        }
+        input.signal?.throwIfAborted();
+        const after = await this.verifyImageSettings(page, requestedSettings, false).catch(() => null);
+        observedSettings = after ?? {};
+        if (!after) return result("SETTINGS_UNVERIFIED");
+        settingsChanged = settingKeys.some(key => before[key] != null && after[key] != null &&
+          !sameSetting(key, before[key], after[key]));
+      }
+      if (settingKeys.some(key => observedSettings[key] == null)) return result("SETTINGS_UNVERIFIED");
+      return result(imageSettingsMatch(requestedSettings, observedSettings) ? "OK" : "SETTINGS_MISMATCH");
+    } finally {
+      this.imageJobRunning = false;
+    }
+  }
+
+  async runImageJob(input: ImageInput) {
+    this.beginImageOperation();
     let state: "not_submitted" | "unknown" | "submitted" = "not_submitted";
     const downloads: { path: string; bytes: number; tileId: string; sourceUrl: string }[] = [];
     const tempDirs: string[] = [];
@@ -753,7 +1005,7 @@ export class FlowBrowserAdapter {
       ...(input.candidateCount != null && { candidateCount: input.candidateCount }),
     } : {};
     let observedSettings: FlowSettingsSnapshot = {};
-    const attachedReferences: Array<{ index: number; role: string; uploadName: string; path: string; sha256?: string }> = [];
+    const attachedReferences: Array<{ index: number; role: string; uploadName: string; stagedUploadName?: string; reused?: boolean; path: string; sha256?: string }> = [];
     try {
       input.signal?.throwIfAborted();
       const refs = (input.referenceFilePaths ?? []).map(ref => typeof ref === "string" ? { path: ref } : ref);
@@ -806,25 +1058,45 @@ export class FlowBrowserAdapter {
         this.assertObservedSettings(requestedSettings, observedSettings);
       };
       await checkSettings(true);
+      const cachePath = this.refCachePath();
+      const refCache = { ...(await loadRefCache(cachePath)), ...this.refCacheMem };
+      const projectKey = canonicalProjectKey(input.projectUrl);
+      const usedStagedNames: string[] = [];
       for (const [idx, ref] of refs.entries()) {
         input.signal?.throwIfAborted();
         guardProject();
         const absolute = path.resolve(ref.path);
-        const uploadName = names[idx];
+        const logicalName = names[idx];
         const dir = await mkdtemp(path.join(tmpdir(), "flow-ref-"));
         tempDirs.push(dir);
-        const uploadPath = path.join(dir, uploadName);
-        await copyFile(absolute, uploadPath);
-        let bound: BoundChip;
+        const cacheKey = ref.sha256 ? `${projectKey}::${ref.sha256}` : null;
+        const priorRecord = cacheKey ? refCache[cacheKey] : undefined;
+        let bound: { chip: BoundChip; stagedName: string; reused: boolean };
         try {
-          bound = await attachReference(page, box, uploadPath, uploadName, boundChips, input.signal);
+          bound = await attachReference(page, box, absolute, dir, logicalName, ref.sha256, priorRecord, boundChips, input.signal);
         } catch (error) {
           input.signal?.throwIfAborted();
           if (error instanceof Error && "code" in error) throw error;
-          throw unverified("Could not upload and verify " + uploadName);
+          throw unverified("Could not upload and verify " + logicalName);
         }
-        boundChips.push(bound);
-        attachedReferences.push({ index: idx + 1, role: ref.role ?? "reference", uploadName, path: absolute, sha256: ref.sha256 });
+        boundChips.push(bound.chip);
+        usedStagedNames.push(bound.stagedName);
+        if (cacheKey) {
+          const entry: CachedUploadedRef = {
+            stagedName: bound.stagedName,
+            ...(bound.chip.opaqueSrc ? { opaqueSrc: bound.chip.opaqueSrc } : {}),
+            updatedAt: new Date().toISOString(),
+          };
+          refCache[cacheKey] = entry;
+          this.refCacheMem[cacheKey] = entry;
+          await saveRefCache(cachePath, refCache);
+        }
+        attachedReferences.push({
+          index: idx + 1, role: ref.role ?? "reference", uploadName: logicalName,
+          ...(bound.stagedName !== logicalName ? { stagedUploadName: bound.stagedName } : {}),
+          ...(bound.reused ? { reused: true } : {}),
+          path: absolute, sha256: ref.sha256,
+        });
       }
       guardProject();
       box = await promptControl(page);
@@ -854,7 +1126,7 @@ export class FlowBrowserAdapter {
         polls++;
         for (const m of await this.inspectMedia()) {
           const key = m.providerMediaId || m.tileId;
-          if (m.kind !== "image" || names.includes(m.title) || !key || baselineIds.has(m.tileId) || baselineIds.has(key)) continue;
+          if (m.kind !== "image" || names.includes(m.title) || usedStagedNames.includes(m.title) || !key || baselineIds.has(m.tileId) || baselineIds.has(key)) continue;
           if (m.providerMediaId && found.get(m.tileId)?.providerMediaId == null) found.delete(m.tileId);
           if (!m.providerMediaId && [...found.values()].some(v => v.tileId === m.tileId)) continue;
           found.set(key, m);
@@ -884,9 +1156,11 @@ export class FlowBrowserAdapter {
           input.signal?.throwIfAborted();
           const saved = await this.downloadMedia({ ...item, projectUrl: input.projectUrl, destinationDir: input.destinationDir });
           downloads.push({ path: saved.path, bytes: saved.bytes, tileId: item.mediaId, sourceUrl: saved.sourceUrl });
-        } catch {
+        } catch (err) {
           return {
             ...details, state: "download_failed" as const, status: "download_failed",
+            downloadError: err instanceof Error ? err.message : String(err),
+            resultMediaIds: items.map(it => it.mediaId),
             downloads, pending: items.slice(i), elapsedMs: Date.now() - startedAt,
           };
         }
