@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { access, copyFile, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { access, copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -96,7 +96,7 @@ export async function promptControl(page:Page) {
     choices.push(box);
   }
   const named=[];
-  for (const box of choices) if(await box.evaluate(e=>/prompt|描述|提示|create|生成|想要/i.test(["placeholder","aria-label","data-placeholder"].map(k=>e.getAttribute(k)).join(" "))))named.push(box);
+  for (const box of choices) if(await box.evaluate(e=>/prompt|描述|提示|create|生成|想要|创作/i.test(["placeholder","aria-label","data-placeholder"].map(k=>e.getAttribute(k)).join(" "))))named.push(box);
   const result=named.length?named:choices;
   if(result.length!==1)throw Error("Expected one visible editable Flow prompt");
   return result[0]!;
@@ -171,37 +171,63 @@ async function promptValue(box: Locator) {
     ? el.value : (el as HTMLElement).innerText).then(value => value.replace(/\r\n/g, "\n"));
 }
 
-async function attachedCards(page: Page, box: Locator) {
+function normalizePromptText(text: string) {
+  return text.replace(/\r\n/g, "\n").replace(/\n{2,}/g, "\n").trim();
+}
+
+type AttachedCard = { labels: string[]; opaqueSrc: string | null; busy: boolean };
+type BoundChip = { name: string; opaqueSrc?: string };
+
+async function attachedCards(page: Page, box: Locator): Promise<AttachedCard[]> {
   const form = box.locator("xpath=ancestor::*[self::form or @data-flow-composer][1]");
   const root = await form.count() ? form : page.locator("body");
-  const cards = page.locator("[data-flow-attached-ref], [data-attached-asset]")
+  const cards = page.locator("[data-flow-attached-ref], [data-attached-asset], flow-ingredient-chip.reference-ingredient-chip, flow-ingredient-chip")
     .or(root.locator("[aria-label^='移除'], [aria-label^='remove ' i], [aria-label='remove' i]"))
     .filter({ visible: true });
   return cards.evaluateAll(nodes => nodes.filter(el => !nodes.some(other => other !== el && other.contains(el)))
     .map(el => {
       const attrs = ["data-flow-attached-ref", "data-attached-asset", "data-filename", "data-file-name", "title", "alt", "aria-label"];
-      return [(el as HTMLElement).innerText, ...[el, ...el.querySelectorAll("img, [title], [aria-label], [data-filename], [data-file-name]")]
+      const labels = [(el as HTMLElement).innerText, ...[el, ...el.querySelectorAll("img, [title], [aria-label], [data-filename], [data-file-name]")]
         .flatMap(n => attrs.map(attr => n.getAttribute(attr) || ""))]
         .flatMap(v => [v.trim(), v.trim().replace(/^(?:remove(?: (?:asset|attachment|image|reference))?|移除(?:素材|图片|参考图)?)[:：\s]*/i, "")]);
+      const isIngredient = el.tagName.toLowerCase() === "flow-ingredient-chip" || !!el.querySelector("img.chip-image");
+      const imgSrc = isIngredient ? (el.querySelector("img")?.getAttribute("src") ?? null) : null;
+      const busy = el.getAttribute("aria-busy") === "true" || !!el.querySelector("[aria-busy='true']");
+      return { labels, opaqueSrc: imgSrc, busy };
     }));
 }
 
-async function checkCards(page: Page, box: Locator, expected: string[], allowPending = false) {
+async function checkCards(page: Page, box: Locator, expected: BoundChip[], allowPending = false) {
   const cards = await attachedCards(page, box);
-  if (cards.length > expected.length || cards.some((labels, i) => !labels.includes(expected[i]))) {
+  if (cards.length > expected.length) {
     throw unverified("Unexpected attachment or filename in the composer.");
+  }
+  for (let i = 0; i < cards.length; i++) {
+    const card = cards[i];
+    const want = expected[i];
+    if (card.busy) {
+      if (allowPending) return false;
+      throw unverified("Attachment chip is still busy.");
+    }
+    const ok = want.opaqueSrc ? card.opaqueSrc === want.opaqueSrc : card.labels.includes(want.name);
+    if (!ok) {
+      throw unverified("Unexpected attachment or filename in the composer.");
+    }
   }
   if (cards.length === expected.length) return true;
   if (allowPending && cards.length === expected.length - 1) return false;
   throw unverified("Missing attachment in the composer.");
 }
 
-async function attachReference(page: Page, box: Locator, uploadPath: string, names: string[], signal?: AbortSignal) {
-  const name = names[names.length - 1];
+async function attachReference(page: Page, box: Locator, uploadPath: string, name: string, boundSoFar: BoundChip[], signal?: AbortSignal): Promise<BoundChip> {
   const add = page.getByRole("button", { name: /在提示框中添加素材|添加素材|add.*asset/i });
-  if (await add.count()) await add.click();
-  const candidates = page.getByText(name, { exact: true }).filter({ visible: true });
-  if (await candidates.count() || await page.getByAltText(name, { exact: true }).count() ||
+  if (await add.count()) {
+    await add.click();
+    await page.waitForTimeout(250);
+  }
+  const exactCandidates = page.getByText(name, { exact: true }).filter({ visible: true });
+  const optionCandidates = page.locator(".cdk-overlay-pane button[role=option], .cdk-overlay-pane .asset-item").filter({ hasText: name }).filter({ visible: true });
+  if (await exactCandidates.count() || await optionCandidates.count() || await page.getByAltText(name, { exact: true }).count() ||
       await page.getByTitle(name, { exact: true }).count()) throw unverified("An asset with this name already exists: " + name);
   const label = /上传媒体|上传图片|upload\s*上传|upload\s*media|upload\s*image|^upload$/i;
   const upload = page.getByRole("button", { name: label }).or(page.getByRole("menuitem", { name: label }));
@@ -210,16 +236,45 @@ async function attachReference(page: Page, box: Locator, uploadPath: string, nam
   await chooser.setFiles(uploadPath);
   let selected = false;
   let confirmed = false;
-  const deadline = Date.now() + 35000;
-  for (let poll = 0; poll < 70 && Date.now() < deadline; poll++) {
+  const deadline = Date.now() + 45000;
+  for (let poll = 0; poll < 90 && Date.now() < deadline; poll++) {
     signal?.throwIfAborted();
     await page.waitForTimeout(500);
-    if (await checkCards(page, box, names, true)) return;
-    if (!selected && await candidates.count()) {
-      if (await candidates.count() !== 1) throw unverified("Multiple assets match " + name);
-      await candidates.click();
-      selected = true;
-      if (await checkCards(page, box, names, true)) return;
+    const cards = await attachedCards(page, box);
+    if (cards.length > boundSoFar.length + 1) throw unverified("Unexpected attachment or filename in the composer.");
+    for (let i = 0; i < Math.min(cards.length, boundSoFar.length); i++) {
+      const want = boundSoFar[i];
+      const ok = want.opaqueSrc ? cards[i].opaqueSrc === want.opaqueSrc : cards[i].labels.includes(want.name);
+      if (!ok) throw unverified("Unexpected attachment or filename in the composer.");
+    }
+    if (cards.length === boundSoFar.length + 1) {
+      const newest = cards[cards.length - 1];
+      if (!newest.busy) {
+        if (newest.labels.includes(name)) return { name };
+        if (selected && newest.opaqueSrc && !boundSoFar.some(b => b.opaqueSrc === newest.opaqueSrc)) {
+          return { name, opaqueSrc: newest.opaqueSrc };
+        }
+        throw unverified("Unexpected attachment or filename in the composer.");
+      }
+      continue;
+    }
+    if (!selected) {
+      const optCount = await optionCandidates.count();
+      if (optCount > 1) throw unverified("Multiple assets match " + name);
+      if (optCount === 1) {
+        const optText = await optionCandidates.first().innerText().catch(() => "");
+        if (!/正在上传|uploading/i.test(optText)) {
+          await optionCandidates.first().click();
+          selected = true;
+        }
+      } else if (await exactCandidates.count()) {
+        if (await exactCandidates.count() !== 1) throw unverified("Multiple assets match " + name);
+        const candText = await exactCandidates.first().innerText().catch(() => "");
+        if (!/正在上传|uploading/i.test(candText)) {
+          await exactCandidates.first().click();
+          selected = true;
+        }
+      }
     }
     if (selected && !confirmed) {
       const confirm = page.getByRole("button", { name: /添加到提示|add to prompt/i });
@@ -543,7 +598,8 @@ export class FlowBrowserAdapter {
                     const requestedName = input.fileName ? path.basename(input.fileName) : `${media.tileId}${ext}`;
                     const destination = path.join(destinationDir, requestedName);
                     await writeFile(destination, buf);
-                    return { path: destination, suggestedFileName: requestedName, sourceUrl: media.href, media, bytes: buf.length };
+                    await this.ensurePngIfRequested(destination);
+                    return { path: destination, suggestedFileName: requestedName, sourceUrl: media.href, media, bytes: (await stat(destination)).size };
                 }
             }
         }
@@ -557,7 +613,12 @@ export class FlowBrowserAdapter {
 
   private async settingsPanel(page: Page) {
     const explicit = page.locator("[data-flow-settings-panel]:visible");
-    return await explicit.count() ? explicit : page.locator("[role=dialog]:visible, [role=menu]:visible");
+    if (await explicit.count()) return explicit;
+    const cdk = page.locator(".cdk-overlay-pane:visible").filter({
+      has: page.locator("button[role=radio], [aria-label*='宽高比'], [aria-label*='选择模型'], .aspect-ratio-menu-trigger")
+    });
+    if (await cdk.count()) return cdk;
+    return page.locator("[role=dialog]:visible, [role=menu]:visible");
   }
 
   private async readSettingsPanel(panel: Locator, trigger: Locator): Promise<FlowSettingsSnapshot> {
@@ -588,16 +649,20 @@ export class FlowBrowserAdapter {
   }
 
   private async verifyImageSettings(page: Page, requested: FlowSettingsSnapshot, apply: boolean) {
-    const explicit = page.locator("[data-flow-settings-trigger]:visible");
-    const named = page.getByRole("button", { name: /设置触发器|模型设置|生成设置|^设置$|^(?:model\s*|generation\s*)?settings(?:\s*trigger)?$/i });
-    const trigger = await explicit.count() ? explicit : await named.count() ? named :
-      page.getByRole("button", { name: /Nano\s*Banana|Imagen/i })
-        .and(page.locator("button:not([role=dialog] *, [role=menu] *, [data-flow-settings-panel] *)"));
+    const explicit = page.locator("[data-flow-settings-trigger]:visible, button.settings-trigger-button:visible");
+    const specificNamed = page.getByRole("button", { name: /设置触发器|模型设置|生成设置|(?:model\s*|generation\s*)?settings\s*trigger/i });
+    const modelBtn = page.getByRole("button", { name: /Nano\s*Banana|Imagen/i })
+      .and(page.locator("button:not(.cdk-overlay-pane *, [role=dialog] *, [role=menu] *, [data-flow-settings-panel] *)"));
+    const fallbackNamed = page.getByRole("button", { name: /^设置$|^(?:model\s*|generation\s*)?settings$/i });
+    const trigger = await explicit.count() ? explicit
+      : await specificNamed.count() ? specificNamed
+      : await modelBtn.count() ? modelBtn
+      : fallbackNamed;
     if (await trigger.count() !== 1) throw mismatch("Expected one settings trigger.");
     let panel = await this.settingsPanel(page);
     if (!await panel.count()) {
       await trigger.click({ timeout: 3000 });
-      await page.locator("[data-flow-settings-panel]:visible, [role=dialog]:visible, [role=menu]:visible")
+      await page.locator("[data-flow-settings-panel]:visible, .cdk-overlay-pane:visible, [role=dialog]:visible, [role=menu]:visible")
         .first().waitFor({ timeout: 3000 }).catch(() => { throw mismatch("Settings panel did not open."); });
       panel = await this.settingsPanel(page);
     }
@@ -615,7 +680,7 @@ export class FlowBrowserAdapter {
               options[0].selected === null && (key === "model" || key === "aspect")) {
             await options[0].locator.click({ timeout: 3000 });
             await page.waitForTimeout(250);
-            const menus = page.locator("[role=listbox]:visible, [role=menu]:visible, [data-flow-settings-panel]:visible, [role=dialog]:visible");
+            const menus = page.locator("[role=listbox]:visible, [role=menu]:visible, .cdk-overlay-pane:visible, [data-flow-settings-panel]:visible, [role=dialog]:visible");
             matches = (await settingControls(menus)).filter(c => sameSetting(c.value[key], target));
           }
           if (matches.length !== 1) throw mismatch("Expected one available option for " + key + "=" + target);
@@ -630,7 +695,12 @@ export class FlowBrowserAdapter {
       throw mismatch("Could not verify settings controls.");
     } finally {
       if (await panel.count() === 1) {
-        await trigger.click({ timeout: 3000 }).catch(() => { throw mismatch("Could not close settings."); });
+        await trigger.click({ timeout: 2000 }).catch(() => undefined);
+        if (await panel.count() === 1) {
+          await panel.waitFor({ state: "hidden", timeout: 1000 }).catch(async () => {
+            await page.keyboard.press("Escape").catch(() => undefined);
+          });
+        }
         await panel.waitFor({ state: "hidden", timeout: 2000 }).catch(() => { throw mismatch("Settings remained open."); });
       }
     }
@@ -711,7 +781,7 @@ export class FlowBrowserAdapter {
       const prompt = input.prompt.replace(/\r\n/g, "\n");
       const guardDraft = async (box: Locator) => {
         const text = await promptValue(box);
-        if (text.trim() && text !== prompt) {
+        if (text.trim() && normalizePromptText(text) !== normalizePromptText(prompt)) {
           throw Object.assign(new Error("Existing Flow prompt left intact."), { code: "PROMPT_DRAFT_CONFLICT" });
         }
         return text;
@@ -719,7 +789,8 @@ export class FlowBrowserAdapter {
       // 切换模式、上传或写入提示词前，先保护未知草稿和已有附件。
       let box = await promptControl(page);
       await guardDraft(box);
-      await checkCards(page, box, []);
+      const boundChips: BoundChip[] = [];
+      await checkCards(page, box, boundChips);
       const agent = page.getByRole("button", { name: /Flow 智能体|Flow Agent/i });
       const body = await page.locator("body").innerText();
       if (await agent.count() === 1 && !/Nano Banana/i.test(body) && /接下来做什么|what.s next/i.test(body)) {
@@ -727,7 +798,7 @@ export class FlowBrowserAdapter {
         await page.waitForTimeout(1000);
         box = await promptControl(page);
         await guardDraft(box);
-        await checkCards(page, box, []);
+        await checkCards(page, box, boundChips);
       }
       const checkSettings = async (apply: boolean) => {
         if (!verify) return;
@@ -744,25 +815,27 @@ export class FlowBrowserAdapter {
         tempDirs.push(dir);
         const uploadPath = path.join(dir, uploadName);
         await copyFile(absolute, uploadPath);
+        let bound: BoundChip;
         try {
-          await attachReference(page, box, uploadPath, names.slice(0, idx + 1), input.signal);
+          bound = await attachReference(page, box, uploadPath, uploadName, boundChips, input.signal);
         } catch (error) {
           input.signal?.throwIfAborted();
           if (error instanceof Error && "code" in error) throw error;
           throw unverified("Could not upload and verify " + uploadName);
         }
+        boundChips.push(bound);
         attachedReferences.push({ index: idx + 1, role: ref.role ?? "reference", uploadName, path: absolute, sha256: ref.sha256 });
       }
       guardProject();
       box = await promptControl(page);
-      if (await guardDraft(box) !== prompt) await box.fill(input.prompt);
+      if (normalizePromptText(await guardDraft(box)) !== normalizePromptText(prompt)) await box.fill(input.prompt);
       const baseline = await this.inspectMedia();
       const baselineIds = new Set(baseline.flatMap(m => [m.tileId, m.providerMediaId].filter(Boolean)));
       // 上传、输入和媒体扫描均结束后只读复核，避免重新选择掩盖了设置重置。
       await checkSettings(false);
       const submit = await submitControl(page, box);
-      await checkCards(page, box, names);
-      if ((await promptValue(box)).trim() !== prompt.trim()) throw Error("Flow prompt changed before submit.");
+      await checkCards(page, box, boundChips);
+      if (normalizePromptText(await promptValue(box)) !== normalizePromptText(prompt)) throw Error("Flow prompt changed before submit.");
       guardProject();
       input.signal?.throwIfAborted();
       state = "unknown";
@@ -948,6 +1021,47 @@ export class FlowBrowserAdapter {
     throw new Error(`Expected one Flow media item, found ${lastMatches.length}. Inspect flow_inspect_page.media and use tileId or providerMediaId.`);
   }
 
+  private async ensurePngIfRequested(destination: string): Promise<void> {
+    if (!destination.toLowerCase().endsWith(".png")) return;
+    const buf = await readFile(destination);
+    if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 &&
+        buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a) return;
+    let mime: string | null = null;
+    if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) mime = "image/jpeg";
+    else if (buf.length >= 12 && buf.toString("ascii", 0, 4) === "RIFF" && buf.toString("ascii", 8, 12) === "WEBP") mime = "image/webp";
+    if (!mime) return;
+    const page = await this.ensurePage();
+    const convertOn = (target: Page) => target.evaluate(async ({ b64, contentType }) => {
+      const raw = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+      const bmp = await createImageBitmap(new Blob([raw], { type: contentType }));
+      const canvas = new OffscreenCanvas(bmp.width, bmp.height);
+      const ctx = canvas.getContext("2d");
+      if (!ctx) throw new Error("2D canvas context unavailable.");
+      ctx.drawImage(bmp, 0, 0);
+      bmp.close();
+      const blob = await canvas.convertToBlob({ type: "image/png" });
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      let bin = "";
+      const chunk = 0x8000;
+      for (let i = 0; i < bytes.length; i += chunk) {
+        bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+      }
+      return btoa(bin);
+    }, { b64: buf.toString("base64"), contentType: mime });
+    let pngB64: string;
+    try {
+      pngB64 = await convertOn(page);
+    } catch {
+      const helper = await page.context().newPage();
+      try { pngB64 = await convertOn(helper); } finally { await helper.close().catch(() => undefined); }
+    }
+    const pngBytes = Buffer.from(pngB64, "base64");
+    if (pngBytes.length < 8 || pngBytes[0] !== 0x89 || pngBytes[1] !== 0x50) {
+      throw new Error("Failed to convert Flow JPEG/WebP download to PNG.");
+    }
+    await writeFile(destination, pngBytes);
+  }
+
   private async saveDownload(download: Download, destinationDirInput: string, fileName: string | undefined, sourceUrl: string) {
     const suggestedFileName = download.suggestedFilename();
     const requestedName = fileName ? path.basename(fileName) : suggestedFileName;
@@ -957,6 +1071,7 @@ export class FlowBrowserAdapter {
     const destination = path.join(destinationDir, requestedName);
     await download.saveAs(destination);
     if ((await stat(destination)).size <= 0) throw new Error("Flow download completed with an empty file.");
+    await this.ensurePngIfRequested(destination);
     return { path: destination, suggestedFileName, sourceUrl };
   }
 

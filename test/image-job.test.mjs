@@ -2,6 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {chromium} from "playwright-core";
 import {existsSync} from "node:fs";
+import {mkdtemp,readFile,rm,writeFile} from "node:fs/promises";
+import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {fileURLToPath} from "node:url";
 import {FlowBrowserAdapter,promptControl,submitControl} from "../dist/src/flow-adapter.js";
@@ -431,4 +433,116 @@ test("failure during submit is unknown, failure while polling stays submitted",a
   });
   assert.equal(await page.evaluate(()=>window.clicks),1);
  }
+});
+
+test("live Angular CDK overlay, header 设置 button, uploading->ready option, flow-ingredient-chip and ProseMirror multiline prompt",async t=>{
+ const browser=await launchTestBrowser(t);
+ const html=`<!doctype html><meta charset="utf-8"><style>.hidden{display:none}</style>
+  <button type="button" aria-label="设置">settings_2</button>
+  <div class="prompt-box-body">
+    <div id="ingredient-bar"></div>
+    <div role="textbox" contenteditable="true" aria-label="您希望创作什么？" class="ProseMirror"></div>
+    <button type="button" id="add-asset" aria-label="在提示框中添加素材">add</button>
+    <button type="button" id="settings-trigger" class="settings-trigger-button" aria-label="设置触发器">🍌 Nano Banana 3 crop_square x2</button>
+    <button type="button" id="submit-btn" aria-label="开始生成">arrow_forward</button>
+  </div>
+  <div id="settings-pane" class="cdk-overlay-pane hidden">
+    <button type="button" role="radio" aria-checked="true">image 图片</button>
+    <button type="button" role="radio" aria-checked="false">videocam 视频</button>
+    <button type="button" aria-haspopup="menu" aria-label="宽高比：1:1">1:1 arrow_drop_down</button>
+    <button type="button" aria-haspopup="menu" aria-label="选择模型系列">🍌 Nano Banana 3 arrow_drop_down</button>
+    <button type="button" role="radio" aria-checked="false">1K</button>
+    <button type="button" role="radio" aria-checked="true">2K</button>
+    <button type="button" role="radio" aria-checked="false">低</button>
+    <button type="button" role="radio" aria-checked="false">中</button>
+    <button type="button" role="radio" aria-checked="true">高</button>
+    <button type="button" role="radio" aria-checked="false">深入透彻</button>
+    <button type="button" role="radio" data-cnt="1" aria-checked="false">x1</button>
+    <button type="button" role="radio" data-cnt="2" aria-checked="true">x2</button>
+  </div>
+  <div id="asset-pane" class="cdk-overlay-pane hidden">
+    <button type="button" id="upload-btn">upload 上传媒体</button>
+    <input type="file" id="file-in" style="display:none">
+    <div id="asset-list"></div>
+  </div>
+  <script>
+    window.clicks=0; window.uploads=[];
+    const sp=document.getElementById("settings-pane");
+    const ap=document.getElementById("asset-pane");
+    document.getElementById("settings-trigger").onclick=()=>sp.classList.toggle("hidden");
+    sp.querySelectorAll("[data-cnt]").forEach(btn=>btn.onclick=()=>{
+      sp.querySelectorAll("[data-cnt]").forEach(b=>b.setAttribute("aria-checked",String(b===btn)));
+      document.getElementById("settings-trigger").textContent="🍌 Nano Banana 3 crop_square "+btn.textContent;
+    });
+    document.getElementById("add-asset").onclick=()=>ap.classList.remove("hidden");
+    document.getElementById("upload-btn").onclick=()=>document.getElementById("file-in").click();
+    document.getElementById("file-in").onchange=e=>{
+      const f=e.target.files[0]; if(!f)return;
+      window.uploads.push(f.name);
+      const opt=document.createElement("button");
+      opt.type="button"; opt.setAttribute("role","option"); opt.className="asset-item";
+      opt.textContent="正在上传 "+f.name+" 图片";
+      document.getElementById("asset-list").prepend(opt);
+      setTimeout(()=>{
+        opt.textContent="image "+f.name+" 图片";
+        opt.onclick=()=>{
+          ap.classList.add("hidden");
+          const chip=document.createElement("flow-ingredient-chip");
+          chip.className="reference-ingredient-chip";
+          chip.innerHTML='<button aria-label="素材" aria-busy="false"><img alt="素材图片" class="chip-image" src="https://flow.google.com/asb/tok_'+window.uploads.length+'=s512-rw"></button>';
+          document.getElementById("ingredient-bar").appendChild(chip);
+        };
+      },150);
+      e.target.value="";
+    };
+    document.getElementById("submit-btn").onclick=()=>{window.clicks++;};
+  </script>`;
+ const {page,projectUrl}=await openFixturePage(t,browser,html);
+ const flow=adapterFor(page);
+ singleNewImage(flow);
+ const out=await flow.runImageJob({
+  projectUrl,
+  prompt:"Line 1\\nLine 2\\nLine 3",
+  destinationDir:"downloads",
+  fileName:"out.png",
+  model:"Nano Banana 3",
+  aspect:"1:1",
+  resolution:"2K",
+  thinkingLevel:"high",
+  candidateCount:1,
+  referenceFilePaths:[
+   {path:join(projectRoot,"package.json"),role:"base",uploadName:"R01_BASE.png"},
+   {path:join(projectRoot,"tsconfig.json"),role:"style",uploadName:"R02_STYLE.png"},
+  ],
+ });
+ assert.equal(out.settingsVerified,true);
+ assert.deepEqual(out.observedSettings,{mode:"image",model:"Nano Banana 3",aspect:"1:1",resolution:"2K",thinkingLevel:"high",candidateCount:1});
+ assert.deepEqual(out.attachedReferences.map(r=>r.uploadName),["R01_BASE.png","R02_STYLE.png"]);
+ assert.equal(await page.evaluate(()=>window.clicks),1);
+});
+
+test("saveDownload losslessly converts Flow JPEG download to PNG when .png fileName is requested",async t=>{
+ const browser=await launchTestBrowser(t);
+ const {page,projectUrl}=await openFixturePage(t,browser,"<!doctype html><meta charset='utf-8'><body></body>");
+ const flow=adapterFor(page);
+ const jpegB64=await page.evaluate(async()=>{
+  const c=new OffscreenCanvas(32,24);
+  const ctx=c.getContext("2d");
+  ctx.fillStyle="#00ff00";ctx.fillRect(0,0,32,24);
+  ctx.fillStyle="#d89c6a";ctx.fillRect(8,4,16,16);
+  const b=await c.convertToBlob({type:"image/jpeg",quality:0.95});
+  const a=new Uint8Array(await b.arrayBuffer());
+  return btoa(String.fromCharCode(...a));
+ });
+ const outDir=await mkdtemp(join(tmpdir(),"flow-jpg2png-"));
+ t.after(()=>rm(outDir,{recursive:true,force:true}));
+ const fakeDownload={
+  suggestedFilename:()=>"flow-2k.jpg",
+  saveAs:async dest=>writeFile(dest,Buffer.from(jpegB64,"base64")),
+ };
+ const saved=await flow.saveDownload(fakeDownload,outDir,"converted.png",projectUrl);
+ const pngBuf=await readFile(saved.path);
+ assert.equal(pngBuf[0],0x89);assert.equal(pngBuf[1],0x50);assert.equal(pngBuf[2],0x4e);assert.equal(pngBuf[3],0x47);
+ assert.equal(pngBuf.readUInt32BE(16),32);
+ assert.equal(pngBuf.readUInt32BE(20),24);
 });
